@@ -2,61 +2,70 @@
 #define MY_ASYNC_TCP_SEND_POOL_H_
 
 
-#include "my_linklist.h"
+#include <cstddef>
 #include <cstdint>
+#include <mutex>
 #include "sdkconfig.h"
-
+#include "esp_log.h"
+#include "AsyncConnection.h"
 
 class AsyncConnection;
 
-// CompeleteCb 定义在 AsyncConnection.h（Append 是公开 API，参数类型不能藏在私有头）
-#include "AsyncConnection.h"
-struct Chunk{
-    AsyncConnection*    conn;   // 关联的连接
-    const void*         data;   // 数据源
-    size_t              len;    // 数据长度
-    size_t              sent;   // 已发送长度
-    void*               ctx;    // 回调上下文
-    CompeleteCb         cb;     // 发送回调
-    uint8_t             flag;   // 标记当前段是no copy还是copy
-    size_t              acked;  // 已确认长度
-    Chunk(AsyncConnection* con = nullptr, const void* d = nullptr,
-         size_t l=0, void* c = nullptr, CompeleteCb fn = nullptr,
-          uint8_t fl = 0) noexcept
-    : conn(con), data(d), len(l), ctx(c), cb(fn), flag(fl)
+
+
+/// @brief 发送管理块
+/// @note 只记"发到哪了、被确认到哪了"，不持有数据
+struct Chunk {
+    AsyncConnection*    conn{nullptr};   // 关联的连接
+    const void*         data{nullptr};   // 数据源
+    size_t              len{0};          // 数据长度
+    size_t              sent{0};         // 已交给 lwip 的长度
+    void*               ctx{nullptr};    // 回调上下文
+    CompeleteCb         cb{nullptr};     // 发送完成回调
+    uint8_t             flag{0};         // 标记当前段是 no copy 还是 copy
+    size_t              acked{0};        // 已确认长度
+    Chunk*              next_{nullptr};  // 链指针：空闲链 或 某连接的发送链
+
+    /// @brief 在空槽位上装载发送任务
+    void Reset(AsyncConnection* c, const void* d, size_t l,
+               void* x, CompeleteCb fn, uint8_t fl) noexcept
     {
-        sent = 0;
+        conn  = c;
+        data  = d;
+        len   = l;
+        sent  = 0;
+        ctx   = x;
+        cb    = fn;
+        flag  = fl;
         acked = 0;
+        next_ = nullptr;
     }
-    ~Chunk() {
-        if (cb) cb(ctx, acked);     // 无论连接是否存活，均执行回调
-        conn = nullptr;
-        data = nullptr;
-        len = 0;
-        sent = 0;
+
+    /// @brief 结算本块：触发完成回调并清空
+    /// @pre 必须在 SendPool 的锁外调用 —— 回调里通常会再 Append，
+    ///      持锁回调就是自己等自己（std::mutex 不可重入）。
+    void Finish() noexcept
+    {
+        CompeleteCb fn = cb;
+        void*       x  = ctx;
+        size_t      a  = acked;
+
+        conn  = nullptr;
+        data  = nullptr;
+        len   = 0;
+        sent  = 0;
+        ctx   = nullptr;
+        cb    = nullptr;
+        flag  = 0;
         acked = 0;
-        cb = nullptr;
-        ctx = nullptr;
-        flag = 0;
+        next_ = nullptr;
+
+        if (fn) fn(x, a);
     }
 };
 
-/// @brief 全局发送管理池（所有连接共享，容量 CONFIG_SEND_POOL_CHUNK）
-/// @note 只存"发送管理块"（Chunk：指针 + 长度 + 已发/已确认游标），
-///       不存数据本身；数据由调用方的 Append 传入并保持有效。
-///
-/// 【线程模型】
-///   lwip 的 recv / sent / poll 回调都不碰本池，只有三条路径会：
-///     - 业务线程：Append（入池）
-///     - tcpip 线程：Flush 里经 LwipApiCall 遍历并 tcp_write（业务线程同步等返回）
-///     - 后台线程：SentHandler / PollHandler 里 Ack、ErrorHandler 里 Clear
-///   前两者与后者确实会并发，由 MyList 内部的 std::mutex 串行化：每次
-///   公共方法都在锁内完成，临界区只有链表的指针改写与一次遍历。
-///   注意 ForEach 的**整个遍历**都在锁内 —— 回调里不能再调本池的任何
-///   方法（std::mutex 不可重入），也不能 erase_if（同轮遍历冲突）。
-///   唯一在 tcpip 线程里调 Clear 的是 tcp_err 的兜底分支（Pend 入队失败）：
-///   那条路径上连接已经废了，宁可冒一次"Chunk 析构回调在 tcpip 线程执行"
-///   的风险，也不让 chunk 永久占池并持有已回收的连接。
+
+/// @brief 全局发送管理池（容量 CONFIG_SEND_POOL_CHUNK，所有连接共享）
 class SendPool {
 public:
     
@@ -65,31 +74,56 @@ public:
         return instance;
     }
 
-    bool IsEmpty() const { return pool_.empty(); }
-    bool HasChunk(AsyncConnection* conn);
     bool Append(AsyncConnection* conn, const void* data, size_t len, uint8_t flags, CompeleteCb cb = nullptr, void* ctx = nullptr);
     bool Ack(AsyncConnection* conn, size_t size);
     void Clear(AsyncConnection* conn);
 
+    /// @brief 本连接是否还有未结算的发送块
+    bool HasChunk(AsyncConnection* conn);
+
+    /// @brief 按 FIFO 遍历本连接的发送链，fn 返回 false 提前终止
+    /// @note 整个遍历在锁内，fn 必须 noexcept、快速、不重入本池。
     template<typename Fn>
-    void ForEach(Fn&& fn) {
-        pool_.for_each(std::forward<Fn>(fn));
+    void ForEach(AsyncConnection* conn, Fn&& fn) {
+        if (!conn) return;
+        std::lock_guard<std::mutex> lock(mtx_);
+        for (Chunk* ch = conn->tx_head_; ch; ch = ch->next_) {
+            if (!fn(*ch)) break;
+        }
+    }
+
+    /// @brief 空闲块数（诊断用）
+    size_t FreeCount() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        size_t n = 0;
+        for (Chunk* ch = free_; ch; ch = ch->next_) ++n;
+        return n;
     }
 
 
 private:
     
-
-
-    SendPool() = default;
-    ~SendPool() = default;
+    SendPool() noexcept;
+    ~SendPool();
 
     SendPool(SendPool&&) = delete;
     SendPool(const SendPool&) = delete;
     SendPool& operator=(SendPool&&) = delete;
     SendPool& operator=(const SendPool&) = delete;
 
-    MyList<Chunk, CONFIG_SEND_POOL_CHUNK> pool_;   // 发送缓冲区链表
+    /// @brief 把一块压回空闲链（调用方须已持锁）
+    void PushFreeLocked(Chunk* ch) noexcept {
+        ch->next_ = free_;
+        free_    = ch;
+    }
+
+    /// @brief 锁外结算整条链：逐块回调后压回空闲链
+    void Recycle(Chunk* list) noexcept;
+
+    mutable std::mutex mtx_;
+    Chunk*             free_{nullptr};                       // 空闲链
+    size_t             used_{0};                             // 已出借块数（诊断）
+    Chunk              slots_[CONFIG_SEND_POOL_CHUNK];       // 全部槽位，构造后不再重建
 };
 
 #endif /* MY_ASYNC_TCP_SEND_POOL_H_ */

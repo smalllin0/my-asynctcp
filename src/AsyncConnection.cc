@@ -215,6 +215,16 @@ void AsyncConnection::Init(tcp_pcb* pcb, ConnRegistry* registry, const ConnOwner
     ack_tx_bytes_.store(0, std::memory_order_release);
     err_code_.store(ERR_OK, std::memory_order_release);
 
+    // 上一轮回收时 SendPool::Clear 应已摘空发送链。这里只做断言，
+    // 不在这里清 —— Clear 会触发业务完成回调，不能落在 tcpip 线程上。
+    if (tx_count_.load(std::memory_order_acquire) != 0) {
+        ESP_LOGE(TAG, "Init: 发送链残留 %u 块，池已泄漏",
+                 (unsigned)tx_count_.load(std::memory_order_acquire));
+    }
+    tx_head_ = nullptr;
+    tx_tail_ = nullptr;
+    tx_count_.store(0, std::memory_order_release);
+
     last_rx_ms_         = SystemInfo::GetMsSinceStart();
     rx_timeout_second_  = 0;
     nodelay_            = false;
@@ -405,10 +415,9 @@ bool AsyncConnection::Append(const void* data, size_t len, uint8_t apiflags,
 /// @brief 把本连接在 SendPool 中的待发数据推入 lwip
 /// @return 本次实际写入 lwip 的字节数
 /// @pre 非 tcpip 线程（内部通过 LwipApiCall 切到 tcpip 执行）
-/// @note 只处理当前连接数据，其他连接的数据一律跳过，
 size_t AsyncConnection::Flush()
 {
-    if (SendPool::GetInstance().IsEmpty()) return 0;
+    if (!SendPool::GetInstance().HasChunk(this)) return 0;
 
     struct FlushMsg {
         AsyncConnection* conn;      // 要刷新的连接（即 this）
@@ -428,9 +437,8 @@ size_t AsyncConnection::Flush()
         uint16_t room = tcp_sndbuf(pcb);
 
 
-        SendPool::GetInstance().ForEach([&](Chunk& chunk) noexcept -> bool {
-            // 回调返回值：true = 继续遍历，false = 提前终止（my-linklist 1.3.0+）
-            if (chunk.conn != m.conn) return true;       // 其他连接，跳过继续
+        SendPool::GetInstance().ForEach(m.conn, [&](Chunk& chunk) noexcept -> bool {
+            // 回调返回值：true = 继续遍历，false = 提前终止
             if (chunk.sent >= chunk.len) return true;    // 本片已写完，继续下一片
 
             if (room == 0) return false;                 // 窗口满，剩余留待下次事件

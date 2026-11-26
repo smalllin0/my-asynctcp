@@ -340,7 +340,7 @@ void AsyncServer::ErrorHandler(AsyncConnection* conn, uint32_t work)
 
     if (!(work & kWorkError)) return;
 
-    // SendPool 必须在后台清：Chunk 析构会回调业务层
+    // SendPool 必须在后台清：Clear 会在锁外逐块触发业务完成回调
     SendPool::GetInstance().Clear(conn);
 
     if (conn->on_error_) {

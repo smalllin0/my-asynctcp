@@ -62,7 +62,7 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 ├── AsyncServer.cc        accept、扫描任务、四个处理体、AcceptTask
 ├── ConnPool.h / .cc      连接对象池（单例）：free / defer / doomed 三链 + 收缩定时器 + 清道夫任务
 ├── ConnRegistry.h / .cc  活连接登记表：段链 + live 位图（每个持有者一份）
-├── SendPool.h / .cc      全局发送管理池：Chunk 链表 + ACK 推进
+├── SendPool.h / .cc      全局发送管理池：空闲链 + 每连接发送链 + ACK 推进
 ├── RxBuffer.h            接收缓冲：pbuf 链 + free 链（生产者 lwIP / 消费者后台）
 └── LwipWrapper.h / .cc   LwipApiCall（同步注入 tcpip）+ LwipRawClose（摘回调后关闭）
 ```
@@ -78,7 +78,6 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 | 组件 | 用途 | 位置 |
 | --- | --- | --- |
 | `my-background` | 后台任务队列（`Schedule` / `Clear`） | `REQUIRES` |
-| `my-linklist` | `MyList<Chunk, CONFIG_SEND_POOL_CHUNK>` | 头文件依赖 |
 | `my-sysinfo` | `SystemInfo::GetMsSinceStart` / `Timeout` | `PRIV_REQUIRES` |
 | `lwip` / `freertos` / `esp_netif` / `esp_timer` | 协议栈与系统设施 | `REQUIRES` |
 
@@ -160,7 +159,7 @@ struct ConnOwner {
 用函数指针而不是虚函数，是因为对象走 placement new + 固定槽复用，装 vptr 不划算；
 只有一个 `wake_handler`，是因为"置了哪几位"已经记在 `work_` 上，唤醒只需要说"有活了"。
 
-### 2. 发送池 `SendPool` — 全局共享
+### 2. 发送池 `SendPool` — 空闲链 + 每连接发送链
 
 ```cpp
 struct Chunk {
@@ -170,15 +169,32 @@ struct Chunk {
     size_t           sent;   // 已 tcp_write 长度
     size_t           acked;  // 已被对端 ACK 长度
     void*            ctx;
-    CompeleteCb      cb;     // 完成回调（Chunk 析构时以 acked 触发）
+    CompeleteCb      cb;     // 完成回调（Finish 时以 acked 触发）
     uint8_t          flag;   // TCP_WRITE_FLAG_COPY / MORE
+    Chunk*           next_;  // 链指针：空闲链 或 某连接的发送链
 };
 ```
 
-- `Append()`：池满（`CONFIG_SEND_POOL_CHUNK`，默认 24）或参数非法返回 `false`，**不打日志**，调用方必须检查返回值。
-- `Ack(conn, size)`：按 `tcp_sent` 上报长度跨 chunk 累加 `acked`，`acked >= len` 的 chunk 由 `erase_if` 摘除，`~Chunk` 触发 `cb(ctx, acked)`。
-- `Clear(conn)`：异常 / 停服时整体清理，防止悬空 `conn` 留在池里。
-- 所有方法都在 `MyList` 的 `std::mutex` 内完成；`ForEach` / `erase_if` 的**整个遍历（含元素析构）都在锁内**，回调不能再调本池任何方法（不可重入）。
+Chunk 共 `CONFIG_SEND_POOL_CHUNK`（默认 24）块，构造时一次性串成空闲链，此后只在两条链之间**迁移**，不复制、不重建：
+
+```
+free_   ──→ [ ]──→[ ]──→[ ]      ← Append 摘链头
+conn A  ──→ [ ]──→[ ]            ← 只有本连接看得到这条链
+conn B  ──→ [ ]
+```
+
+| 接口 | 复杂度 | 说明 |
+| --- | --- | --- |
+| `Append(conn, …)` | O(1) | 空闲链摘头 → 挂到 `conn->tx_tail_`；空闲链空即返回 `false`，**不打日志** |
+| `Ack(conn, size)` | O(本连接块数) | 一趟走完本连接链，整块确认完的摘下，出锁后逐块 `Finish()` |
+| `Clear(conn)` | O(本连接块数) | 整链摘下，出锁后逐块 `Finish()` 并压回空闲链 |
+| `HasChunk(conn)` | **O(1)，不取锁** | 读 `conn->tx_count_`（原子计数） |
+| `ForEach(conn, fn)` | O(本连接块数) | 整个遍历在锁内，`fn` 必须 noexcept、不可重入本池 |
+
+- 链头挂在连接对象上：`AsyncConnection::tx_head_ / tx_tail_ / tx_count_`，`friend class SendPool`。所以按连接的操作（`Ack` / `Clear` / `HasChunk` / `Flush`）都不再扫全表。
+- 装载用 `Reset()`、结算用 `Finish()`，**不靠构造/析构**：槽位永不重建，只有 `Finish()` 过的块才能压回空闲链。
+- `Ack` / `Clear` 都是"锁内摘链 → 锁外 `Finish()`"，所以**完成回调里可以再 `Append`**。
+- 容量仍是全局 24 块共享，单条连接理论上能吃光（`tx_count_` 现成，要做 per-conn 配额在这里加）。
 
 ### 3. 接收缓冲 `RxBufferLink`（`RxBuffer.h`）
 
@@ -499,8 +515,8 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 
 ### 发送路径
 
-1. `Append()` → `SendPool::Append` 入池；带 `COPY` 时立刻 `Flush()`。
-2. `Flush()` → `LwipApiCall` 进 tcpip：取 `tcp_sndbuf` 快照 → `ForEach` 只处理本连接 chunk → `tcp_write`（窗口不足补 `TCP_WRITE_FLAG_MORE`）→ 有写入则 `tcp_output`。
+1. `Append()` → `SendPool::Append` 入本连接发送链；带 `COPY` 时立刻 `Flush()`。
+2. `Flush()` → `LwipApiCall` 进 tcpip：取 `tcp_sndbuf` 快照 → `ForEach` 只遍历本连接那条链 → `tcp_write`（窗口不足补 `TCP_WRITE_FLAG_MORE`）→ 有写入则 `tcp_output`。
 3. `tcp_write` 返回非 `ERR_OK`（典型 `ERR_MEM`）立即终止遍历：`room` 是本地快照，不知道 lwIP 的 `TCP_SND_QUEUELEN` 约束。
 4. 对端 ACK → `tcp_sent` → `ack_tx_bytes_ += len` + `Pend(kWorkSent)` → 后台 `SentHandler` 一次性 `Ack`。
 5. 池空 → `on_drain_`；还有剩余 → `Flush()` 继续推。
@@ -509,8 +525,8 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 
 - `Close()` 只是"开始关闭"：切状态、`Flush()`、试关一次。真正 `tcp_close` 由 `TryClose()` 三条件齐备时执行，否则靠后续 `tcp_sent` / `tcp_poll` 带来的扫描趟次重试。
 - `Close()` 里那次 `TryClose()` 在 `PollHandler` 路径上一定失败（`events_ > 0`），是紧随其后的 `Finish()` 真正关掉的；保留它是为了让"调用者栈上就地关掉"这条常见路径不必等一个 poll 周期。
-- `Shutdown()`（停服专用，私有）：`Close()` → `SendPool::Clear(this)` → `TryClose()`。多一步 `Clear` 是因为停服后没人再消费 `tcp_sent`，不主动清池就永远卡在"池里有 chunk"。
-- `tcp_err` 路径特殊：lwIP 约定回调返回后 pcb 已失效，故就地 `pcb_ = nullptr`、`DropAll + PbufFree`、直落 `k_Closed`、寄存 `err_code_`、`Pend(kWorkError)`；`SendPool::Clear` 留给后台（`Chunk` 析构会回调业务，不宜在 tcpip 线程做）。只有 `Pend` 失败时才就地清理并 `TryRelease` —— 漏清理会让 chunk 永久占池并持有已回收的 conn。
+- `Shutdown()`（停服专用，私有）：`Close()` → `SendPool::Clear(this)` → `TryClose()`。多一步 `Clear` 是因为停服后没人再消费 `tcp_sent`，不主动清空发送链就永远卡在"链上还有 chunk"这一条前置上。
+- `tcp_err` 路径特殊：lwIP 约定回调返回后 pcb 已失效，故就地 `pcb_ = nullptr`、`DropAll + PbufFree`、直落 `k_Closed`、寄存 `err_code_`、`Pend(kWorkError)`；`SendPool::Clear` 留给后台（`Finish` 会触发业务回调，不宜在 tcpip 线程做）。只有 `Pend` 失败时才就地清理并 `TryRelease` —— 漏清理会让 chunk 永久占池并持有已回收的 conn。
 - `TryRelease()`：`on_release_` → `owner_ = nullptr` → `k_Recycled` → `DeferRecycle`（先 `DetachSlot` 清位）。下一个 `Allocate()` 的 `CommitRecycle()` 把它搬回 free 链。
 - `~AsyncConnection` 是最后一道防线：清 `SendPool` → `LwipApiCall` 里 `DropAll + PbufFree + LwipRawClose` → `events_ != 0` 打 UAF 告警 → 清空回调 → 释放接收缓冲。
 
@@ -521,11 +537,11 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 1. **禁止在 lwIP 回调里调 `LwipApiCall`**：`tcpip_api_call` 是同步等待，在 tcpip 线程自身调用必然死锁。跨线程动作一律 `Pend(bits)`，由扫描任务推进。
 2. **`LwipRawClose` 只能在 tcpip 线程**；`~AsyncConnection` **绝不能**在 tcpip 或扫描任务里执行（它内部会 `LwipApiCall`，且扫描任务正持有该对象）。
 3. **`Append` 的 no-copy 语义**：不带 `TCP_WRITE_FLAG_COPY` 时池里只有指针，`data` 必须保活到 `CompeleteCb` 触发。
-4. **`CompeleteCb` 在 `MyList` 锁内执行**：`Ack` / `Clear` 的 `erase_if` 会析构 chunk，回调里**不能**再调 `SendPool` / `Append` / `Flush` / `Close`（都不可重入）——会当场自锁。停服路径尤其要注意，回调跑在 `End()` 的调用线程上。
+4. **`CompeleteCb` 在锁外执行**：`Ack` / `Clear` 都是"锁内摘链 → 锁外 `Finish()`"，所以回调里可以再 `Append`（续发下一批就是这么写的）。但不要在回调里**析构**本连接——`Finish` 的调用栈还在这个连接的处理路径上，交给 `Close()` 走正常回收。
 5. **`OnData` 的 `data` 只在回调期间有效**，需要留存必须拷贝。
 6. **`events_` 不能绕过**：处理体前后必须 `IncPending/DecPending`。业务在回调里调 `Close()` 时 `TryClose` 会因 `events_ > 0` 早退 —— 这正是防止"在自己的栈上把自己回收掉"的闸门。新增任何后台入口都要遵守。
 7. **调度失败要有兜底**：`Pend` 返回 `false` 说明没人会处理，`tcp_err` 路径就地清理；其余路径把位留着等下一轮 poll。
-8. **复用对象要清场**：`Init()` 必须复位 `work_` / `ack_tx_bytes_` / `err_code_` / `events_` / `released_` / `ack_rx_bytes_`，否则新连接一上来就被当成上一条的事件处理。
+8. **复用对象要清场**：`Init()` 必须复位 `work_` / `ack_tx_bytes_` / `err_code_` / `events_` / `released_` / `ack_rx_bytes_` / `tx_head_` / `tx_tail_` / `tx_count_`，否则新连接一上来就被当成上一条的事件处理，甚至接着用上一条的发送链。
 9. **`TakeWork` 的返回值必须与掩码相与**（见[扫描任务](#扫描任务与事件位)）。
 
 ---
@@ -581,6 +597,17 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 1. 发送池满时增加可配置策略：先对目标连接 `Flush()` 腾出空间再尝试入池，减少静默失败。
 2. 扫描改为"只遍历本轮有位的连接"（按段汇总位图），摆脱全表遍历。
 3. 多服务共存的扫描任务名隔离（每实例一个名字），消除 `Clear` 的越界影响。
+
+- 问题
+  1. Append只在Copy模式下才Flush
+  2. 池满静默返回false,无背压查询：业务侧写不出“把窗口填满”的循环，加Space()
+  3. HasChunk是全局线性扫描：被PollHandler/SetHandler/TryClos高频调用，加1个conn级原子chunk计数即可O(1)
+  4. Flush在lwip线程持有sendpool全局锁遍历全表：Chunk挂在连接上
+  5. Ack先foreach再erase_if两次加锁
+  6. rx_timeout_second/last_rx_ms非原子跨线程读写
+  7. RecvHandler的if（conn->on_data_依赖一个隐式前提：OnData中添加if(cb) Pend(kWorkRecv)
+  8. tcp_recved只在下一次补
+  9. pollHandler每tick对每条已建立连接调一次on_drain_
 
 ---
 

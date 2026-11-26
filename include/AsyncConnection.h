@@ -4,7 +4,6 @@
 #include "lwip/tcp.h"
 #include "lwip/priv/tcpip_priv.h"
 #include "my_background.h"
-#include "my_linklist.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -12,8 +11,10 @@
 class AsyncServer;
 class AsyncConnection;
 class ConnRegistry;
+class SendPool;
 struct RxBufferLink;
 struct ConnSeg;
+struct Chunk;
 
 
 /// @brief 连接生命周期（会话视角，不含 listen 态）
@@ -50,33 +51,6 @@ struct ConnSlot {
     bool     Valid() const { return seg != nullptr; }
 };
 
-// ============================================================
-// ConnOwner —— 连接的"持有者"接口
-//
-// 【为什么要有它】
-//   连接只做两件事需要外部帮忙：把待办位兑现成一次后台扫描，
-//   以及知道自己属于谁。前者以前直接调 AsyncServer 的成员函数，
-//   于是连接被钉死在"服务端"这一个身份上 —— 客户端要实现自己的
-//   扫描时，要么复制一份 AsyncConnection，要么去耦一个空服务器。
-//
-//   这里换成一个函数指针 + 一个上下文指针：谁持有连接，谁就填一张
-//   表交给 Init。连接侧只认这张表，不再认识任何具体类型。
-//
-// 【为什么只有一个 wake】
-//   置什么位、置了几位，连接上已经记在 work_ 里了，唤醒只需要说
-//   "有活了"这一件事。持有者那边是一条扫描还是四条，是它的自由 ——
-//   本组件就是一条，所以这里再按位分四份就是四个指向同一处的指针。
-//   真需要按事件分开调度时，在自己的 wake_handler 里读 Work() 决定
-//   叫谁即可，接口仍然够用。
-//
-// 【为什么不用虚函数】
-//   虚函数要在连接对象里装 vptr，四十条连接就是四十个指针，
-//   而这张表是每个持有者一份、只读、可以静态复用的。
-//
-// 【为什么 ctx 是 void*】
-//   表本身要能放在持有者对象里（server 的 this），而持有者类型
-//   各不相同。ctx 由持有者自己填、自己解释，连接侧只负责原样回传。
-// ============================================================
 
 /// @brief 连接持有归属（服务）接口
 struct ConnOwner {
@@ -156,9 +130,7 @@ public:
     void OnDrain(DrainCb cb, void* arg = nullptr)     { on_drain_   = cb; on_drain_arg_   = arg; }
     void OnRxWake(RxWakeCb cb, void* arg = nullptr)   { on_rx_wake_ = cb; on_rx_wake_arg_ = arg; }
 
-    // ---------------------------------------------------------
-    // 接收模式 / 拉取接口
-    // ---------------------------------------------------------
+    
 
     /// @brief 设置接收交付方式
     /// @note 约定在连接建立后、数据流开始前设置一次；
@@ -169,17 +141,8 @@ public:
     size_t Read(void* dst, size_t len);
     size_t FlushAck();
 
-    // ---------------------------------------------------------
-    // 待办位（给 AsyncServer 的扫描任务用）
-    // ---------------------------------------------------------
 
     /// @brief 置待办位并唤醒负责它的扫描任务
-    /// @note 可在 tcpip 线程调用：只做一次原子或 + 一次任务入队，
-    ///       不取锁、不回调业务层。
-    /// @note 对应的扫描任务已经在排队/在跑时，这次调用只置位不入队 ——
-    ///       那一轮会把新置的位一起处理（电平触发，不会丢事件）。
-    /// @return true 表示已经有人会处理；false 表示入队失败（队列满），
-    ///         调用方在 tcpip 回调这类"不会再有下一次事件"的路径上要兜底。
     bool     Pend(uint32_t bits);
 
     /// @brief 读当前待办位（只看，不摘）
@@ -197,6 +160,7 @@ private:
     friend class AsyncServer;
     friend class ConnPool;
     friend class ConnRegistry;
+    friend class SendPool;      
 
 
     void Init(tcp_pcb* pcb, ConnRegistry* registry, const ConnOwner* owner);
@@ -216,6 +180,12 @@ private:
     void HandleSentEvent(uint16_t len);
 
     AsyncConnection*                next_{nullptr};
+
+
+    Chunk*                          tx_head_{nullptr};          // 链头
+    Chunk*                          tx_tail_{nullptr};          // 链尾
+    std::atomic<uint16_t>           tx_count_{0};               // 链上块数（无锁读，给 HasChunk 用）
+
     struct RxBufferLink*            buffer_link_{nullptr};      // 接收数据缓冲链
     ConnSlot                        slot_;                      // 连接所在槽信息
     ConnRegistry*                   registry_{nullptr};         // 活跃连接注册表
