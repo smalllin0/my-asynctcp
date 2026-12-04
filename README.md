@@ -4,7 +4,7 @@
 
 核心设计目标：**lwIP tcpip 线程与业务后台线程彻底解耦**。所有 lwIP 回调只做三件事——收数据、记长度、置待办位；真正的业务回调（连接建立 / 数据到达 / 发送完成 / 错误 / 轮询 / 归还）全部由 `AsyncServer` 的**一条扫描任务**（唯一唤醒入口 `ConnOwner::wake_handler`）在 `MyBackground` 后台线程统一执行。因此业务侧可以在回调里做解析、分配内存、继续 `Append`，而不会阻塞协议栈。
 
-- 版本：`1.3.0`（依赖 IDF >= 5.4、`my-background` >= 1.3.1、`my-linklist` >= 1.2.0、`my-sysinfo` >= 1.0.0）
+- 版本：`1.4.0`（依赖 IDF >= 5.4、`my-background` >= 2.0.0、`my-linklist` >= 1.2.0、`my-sysinfo` >= 1.0.0）
 - 适用范围：**仅服务端**（accept 路径）。客户端主动连接入口已移除，见 [已知限制](#已知限制与注意事项)。
 
 ---
@@ -124,9 +124,9 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 
 | 任务名 | 谁排的 | 何时排 | 参数 |
 | --- | --- | --- | --- |
-| `TcpWorker` | `AsyncServer::WakeTcpHandler()` | 连接置位后叫一声；`scan_running_` 保证同时最多一棒 | `AsyncServer*` |
-| `TcpAccept` | `AsyncServer::AcceptCb()` | 每次 accept 一条连接排一次 | `server* + conn*` |
-| `DrainTcpPool` | `ConnPool::ScheduleDrain()` | doomed 链非空时排，清完自己退场 | `ConnPool*` |
+| `TcpWorker` | `AsyncServer::WakeTcpHandler()` | 连接置位后叫一声；`scan_running_` 保证同时最多一棒；遍历后又攒出活就返回 `true` 重排（不另排一棒） | `AsyncServer*` |
+| `TcpAccept` | `AsyncServer::AcceptCb()` | 每次 accept 一条连接排一次；单次交付，返回 `false` | `server* + conn*` |
+| `DrainTcpPool` | `ConnPool::ScheduleDrain()` | doomed 链非空时排；清完还有（销毁期间又被 doom / 遍历在跑被跳过）就返回 `true` 重排 | `ConnPool*` |
 
 > `TcpWorker` 是**按名字**清理的（`End()` 里 `bg.Clear("TcpWorker")`）。多个 `AsyncServer` 共存时
 > 它们共用这个名字，停一个服务会顺带清掉别的服务**尚未开始执行**的那一棒——对方不会永久停摆
@@ -280,16 +280,30 @@ ReapPoolStep ──► doomed_ ──► DrainTcpPool 任务：~AsyncConnection 
 
 ```
 1. stopping_ = true                  ← 此后 Pend 唤醒一律失败、AcceptCb 直接 abort
-2. bg.Clear("TcpWorker") + scan_running_ = false
+2. bg.Clear("TcpWorker")             ← 摘掉排队中的那一棒
+   等 scan_nodes_ 归零                 ← 正在执行的那一棒看到 stopping_ 会返回 false 退场，
+   每拍再 Clear 一次                    不给它把自己重排回队尾的机会
+   scan_running_ = false             ← 兜底归零
 3. LwipApiCall：tcp_accept(nullptr) + tcp_close(监听 pcb)
 4. registry_->CloseAll()             ← 每条连接 Shutdown()
    registry_->WaitDrained(500)       ← 等 alive_ 归零且无遍历
    registry_->Release()              ← 放段；有残留则强制销毁
 ```
 
+第 2 步是 requeue 之后必须补的：`Clear()` 看不见"正在执行的那一个"，而它结束前会把节点
+挂回队尾 —— 节点落在 `Clear()` 之后残留，等第 4 步 `registry_->Release()` 之后再跑就是 UAF。
+
+等的是**节点计数 `scan_nodes_` 归零**，不是 `scan_running_`：任务在收尾时会先 `store(false)`
+交还标记、再去复查一遍 registry，这段窗口里标记是 false 但节点还活着。只看标记就会在它
+遍历 `registry_` 的时候提前放行。
+
+计数还有个作用：收尾"交还 → 复查 → 抢回"失败时，说明已经有新的一棒被排出来了，旧节点析构
+不能把新节点持有的标记抹掉（否则新节点在"无人持有"状态下扫描，同样会导致上面的提前放行）。
+`DropTcpScan` 只在 `scan_nodes_` 减到 0 时才清 `scan_running_`。
+
 accept 成功后的路径（全在 tcpip 线程）：池里取对象 → `Init()`（挂 lwIP 回调、清全部状态）→ `SetNoDelay` → 置 `k_Established` → `IncPending()` → 排 `TcpAccept` 到后台。排不上就 `LwipRawClose` + 置 `k_Closed` + `DecPending` + `DeferRecycle`，不泄漏 pcb。
 
-`AcceptTask::Run()` 调业务 `on_accept_`，返回前补一次 `Pend(kWorkRecv)`：业务回调安装之前到达的字节已经在 `buffer_link_` 里，这一下把它们交付出去。
+`AcceptTask::Run()` 调业务 `on_accept_`，返回前补一次 `Pend(kWorkRecv)`：业务回调安装之前到达的字节已经在 `buffer_link_` 里，这一下把它们交付出去。它恒返回 `false` —— accept 是单次交付，交付完节点就该析构。
 
 ---
 
@@ -309,14 +323,19 @@ accept 成功后的路径（全在 tcpip 线程）：池里取对象 → `Init()
 扫描任务的骨架（`src/AsyncServer.cc`）：
 
 ```cpp
-void AsyncServer::TcpScanTask(void* arg)
+bool AsyncServer::TcpScanTask(void* arg)
 {
     auto* server = static_cast<AsyncServer*>(arg);
-    if (!server) return;
+    if (!server) return false;
+    if (server->stopping_.load()) {                    // 停止中：registry_ 可能正在释放
+        server->scan_running_.store(false);
+        return false;
+    }
 
-    server->scan_running_.store(false);            // 先松手：本轮跑的时候新位能再排一棒
-
-    server->registry_->ForEachLive([server](AsyncConnection* conn) {
+    // 整趟持有 scan_running_：同一时刻只有一个扫描节点，重排也不会和
+    // "新排的那一棒"抢着消费同一批工作位
+    bool more = false;
+    server->registry_->ForEachLive([server, &more](AsyncConnection* conn) {
         if (!(conn->Work() & kScanMask)) return;   // 快筛：一位都没有，连计数都不动
 
         conn->IncPending();                        // 进场：本轮内不会被回收
@@ -334,8 +353,19 @@ void AsyncServer::TcpScanTask(void* arg)
         if (polled && !fatal) server->PollHandler(conn);
         if (fatal) server->ErrorHandler(conn, fatal);
 
+        // 收尾前读：之后对象可能已被 DeferRecycle 复用到别的连接上
+        if (conn->Work() & kScanMask) more = true;  // 业务回调里又 Pend 了一次
+
         Finish(conn);                              // DecPending → TryClose → TryRelease
     });
+
+    if (server->stopping_.load()) { server->scan_running_.store(false); return false; }
+    if (more) return true;                         // 还有活：重排，标记继续持有
+
+    server->scan_running_.store(false);            // 先交还，再复查抢回
+    if (server->AnyPendingWork() &&
+        !server->scan_running_.exchange(true)) return true;
+    return false;
 }
 ```
 

@@ -109,8 +109,21 @@ void AsyncServer::End()
     stopping_.store(true, std::memory_order_release);
 
     // 2. 停止排队中的扫描任务
+    //    重排多了一个窗口：Clear 看不见"正在执行的那一个"，而它结束前会把节点
+    //    挂回队尾 —— 节点落在 Clear 之后残留，等 registry_ 释放后再跑就是 UAF。
+    //    这里反复"清一次 + 给它一拍"，直到 scan_running_ 落地（任务看到 stopping_
+    //    会自行返回 false），最后再无条件归零兜底。
     auto& bg = MyBackground::GetInstance();
     bg.Clear(kTcpWorkerName);
+    if (!bg.OnBackgroundThread()) {
+        // 等的是"节点还有没有"，不是"标记有没有交还"：任务在收尾时会先撒手再
+        // 复查（此时标记为 false 但节点还活着），只看标记会在它遍历 registry_
+        // 时提前放行，后面 Release() 就是 UAF。
+        for (int i = 0; i < 500 && scan_nodes_.load(std::memory_order_acquire) != 0; ++i) {
+            vTaskDelay(pdMS_TO_TICKS(1));
+            bg.Clear(kTcpWorkerName);
+        }
+    }
     scan_running_.store(false, std::memory_order_release);
 
     // 3. 停止监听
@@ -144,6 +157,9 @@ struct AsyncServer::AcceptTask : BgTask {
     struct Data {
         AsyncServer*        server;
         AsyncConnection*    conn;
+        /// 是否已经进入过 Run（= 交给业务）。等价于基类被删掉的 executed：
+        /// 只有"排上队但没来得及跑就被 Clear"才需要在这里代为关连接。
+        bool                delivered{false};
     };
     AcceptTask(AsyncServer* s, AsyncConnection* c) {
         emplace<Data>(s, c);
@@ -154,7 +170,7 @@ struct AsyncServer::AcceptTask : BgTask {
         auto* conn = d->conn;
 
         conn->DecPending();
-        if (!executed) {
+        if (!d->delivered) {
             LwipApiCall(conn, [](void* ctx){
                 auto* conn = reinterpret_cast<AsyncConnection*>(ctx);
                 LwipRawClose(conn->pcb_);
@@ -164,9 +180,14 @@ struct AsyncServer::AcceptTask : BgTask {
         }
     }
     protected:
-    void Run() override {
+    /// @return 恒为 false：accept 是单次交付，交付完就完成
+    bool Run() override {
         auto* d = get<Data>();
-        if (!d) return;
+        if (!d) return false;
+
+        // 一进 Run 就算交付：业务回调已经能拿到 conn，此时析构不该再代关连接。
+        // 放在回调之前，与旧 executed（Invoke 内、Run 之前置位）的时序保持一致。
+        d->delivered = true;
         
         auto* server = d->server;
         auto* conn = d->conn;
@@ -176,6 +197,7 @@ struct AsyncServer::AcceptTask : BgTask {
         // 那时 on_data_ / on_rx_wake_ 还是空，扫描只能把它们留在缓冲里。
         // 业务回调刚装好，这里叫一轮扫描把它们交付出去。
         conn->Pend(kWorkRecv);
+        return false;
     }
 };
 
@@ -189,10 +211,15 @@ bool AsyncServer::WakeTcpHandler()
     // 已经排上或者正在跑
     if (scan_running_.exchange(true, std::memory_order_acq_rel)) return true;
 
+    // 先计数再排队：节点可能在 Schedule 返回前就被后台跑完并析构，
+    // 计数必须提前加，否则那次析构会把计数减成负值
+    scan_nodes_.fetch_add(1, std::memory_order_acq_rel);
+
     if (!MyBackground::GetInstance().Schedule(kTcpWorkerName,
                                               &AsyncServer::TcpScanTask,
                                               &AsyncServer::DropTcpScan,
                                               this)) {
+        scan_nodes_.fetch_sub(1, std::memory_order_acq_rel);
         scan_running_.store(false, std::memory_order_release);
         ESP_LOGE(TAG, "%s 调度失败", kTcpWorkerName);
         return false;
@@ -210,17 +237,22 @@ void AsyncServer::Finish(AsyncConnection* conn)
 }
 
 /// @brief 扫描任务：一趟遍历，把每条连接欠的活一次性做完
-void AsyncServer::TcpScanTask(void* arg)
+/// @return true = 本趟之后还有活，重排本节点；false = 完成，节点析构
+/// @note 整趟都持有 scan_running_，所以同一时刻只有一个扫描节点。重排期间
+///       新置的位由下一次遍历消化，不会被另排一棒抢着消费（那也是重复扫描）。
+bool AsyncServer::TcpScanTask(void* arg)
 {
     auto* server = static_cast<AsyncServer*>(arg);
-    if (!server) return;
+    if (!server) return false;
 
-    // 先松手：这一轮跑的时候新到的位可以另排一棒。
-    // 松手发生在遍历之前，所以不存在"位已置上却没人会看到"的窗口：
-    // 要么这一轮遍历会走到它，要么下一棒会。
-    server->scan_running_.store(false, std::memory_order_release);
+    // 停止中：registry_ 可能正在被释放，再遍历就是 UAF，直接退场。
+    // 标记不由这里交还 —— 节点析构时 DropTcpScan 会按计数判断"是不是最后一个"
+    if (server->stopping_.load(std::memory_order_acquire)) {
+        return false;
+    }
 
-    server->registry_->ForEachLive([server](AsyncConnection* conn) {
+    bool more = false;
+    server->registry_->ForEachLive([server, &more](AsyncConnection* conn) {
         // 一位都没有：这条连接这轮没事，连计数都不用动
         if (!(conn->Work() & kScanMask)) return;
 
@@ -258,8 +290,40 @@ void AsyncServer::TcpScanTask(void* arg)
         //    kWorkClose 没有正文：Finish 里那次 TryClose 就是它的全部
         if (fatal) server->ErrorHandler(conn, fatal);
 
-        Finish(conn);
+        // 收尾之前读一次"还剩什么"：业务回调里可能又 Pend 了。
+        // 必须放在 Finish 之前 —— 之后对象可能已被 DeferRecycle 复用到别的连接上
+        if (conn->Work() & kScanMask) more = true;
+
+        Finish(conn);                              // DecPending → TryClose → TryRelease
     });
+
+    // 遍历途中被停服：不重排，交给析构（DropTcpScan）交还标记
+    if (server->stopping_.load(std::memory_order_acquire)) {
+        return false;
+    }
+
+    // 遍历期间又攒出了活：直接重排，标记不撒手
+    if (more) return true;
+
+    // 没有残留：先交还标记，再复查一次并抢回 —— 兜住"遍历走过某条连接之后
+    // 才置上的位"。抢不回来说明别人已经排了新的一棒，交给它。
+    server->scan_running_.store(false, std::memory_order_release);
+    if (server->AnyPendingWork() &&
+        !server->scan_running_.exchange(true, std::memory_order_acq_rel)) {
+        return true;
+    }
+    return false;
+}
+
+/// @brief 是否还有连接欠着扫描位
+/// @note 用 ForEachLive 走一遍：只看不摘，代价是一次指针追逐，只在收尾时调一次
+bool AsyncServer::AnyPendingWork() const
+{
+    bool has = false;
+    registry_->ForEachLive([&has](AsyncConnection* conn) {
+        if (!has && (conn->Work() & kScanMask)) has = true;
+    });
+    return has;
 }
 
 /// @brief 接收：交付数据，或对 kPull 持有者响门铃
@@ -349,11 +413,18 @@ void AsyncServer::ErrorHandler(AsyncConnection* conn, uint32_t work)
     }
 }
 
-/// @brief 扫描任务析构
-void AsyncServer::DropTcpScan(void* arg, bool executed)
+/// @brief 扫描节点被销毁：最后一个节点消失时交还"已有一棒"的标记
+/// @note 不能无条件清零。收尾时任务会先 store(false) 再复查抢回，这段窗口里
+///       WakeTcpHandler 可能已经排了新的一棒 —— 清掉就把新节点持有的标记抹了。
+///       按计数判断："我是不是最后一个"，是才撒手。
+/// @note 节点退场必然"跑过"（重排的还会跑多轮），没有需要区分的执行状态；
+///       标记是否该交还只看节点计数。
+void AsyncServer::DropTcpScan(void* arg)
 {
     auto* server = static_cast<AsyncServer*>(arg);
-    if (server && !executed) {
+    if (!server) return;
+
+    if (server->scan_nodes_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
         server->scan_running_.store(false, std::memory_order_release);
     }
 }

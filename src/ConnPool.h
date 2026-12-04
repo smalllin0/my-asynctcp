@@ -27,6 +27,9 @@ public:
     void CommitRecycle();
     void ReapPoolStep();
     void DestroyDoomed();
+    /// @brief doomed 链上是否还有待析构对象
+    /// @note 供清理任务决定是否重排：DestroyDoomed 会因为"正在遍历"而跳过
+    bool HasDoomed() const noexcept;
     void DestroyNow(AsyncConnection* conn) noexcept;
     void ClearSlotsCache(ConnRegistry* reg);
     uint32_t CachedCount() const { return free_.load(std::memory_order_relaxed); }

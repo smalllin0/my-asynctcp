@@ -208,8 +208,14 @@ void ConnPool::ReapPoolStep()
     if (dropping && !drain_scheduled_.exchange(true)) ScheduleDrain();
 }
 
-/// @brief 销毁doom链中的连接（后台任务上下文）
-/// @note 后台任务上下文
+/// @brief doomed 链上是否还有待析构对象
+bool ConnPool::HasDoomed() const noexcept
+{
+    std::scoped_lock lock(mtx_);
+    return doomed_head_ != nullptr;
+}
+
+/// @brief 销毁 doom 链中的连接（后台任务上下文）
 void ConnPool::DestroyDoomed()
 {
     // 防止重复调度。
@@ -268,11 +274,14 @@ void ConnPool::ScheduleDrain()
 {
     if (!MyBackground::GetInstance().Schedule(
         "DrainTcpPool", 
-        [](void* ctx) {
+        [](void* ctx) -> bool {
             auto* self = static_cast<ConnPool*>(ctx);
             self->DestroyDoomed();
+            // 清完还有（销毁期间又被 doom，或遍历在跑被跳过）：重排再清一轮。
+            // 没有就返回 false，节点析构 → free_fn 复位 drain_scheduled_
+            return self->HasDoomed();
         },
-        [](void* ctx, bool) {
+        [](void* ctx) {
             auto* self = static_cast<ConnPool*>(ctx);
             self->drain_scheduled_.store(false, std::memory_order_release);
             
