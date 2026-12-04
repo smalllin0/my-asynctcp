@@ -1,5 +1,5 @@
 description: 异步TCP组件
-license: Apache 2.0
+license: "Apache-2.0"
 repository: https://github.com/smalllin0/my-asynctcp.git
 version: 1.4.0
 dependencies:
