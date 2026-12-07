@@ -11,10 +11,37 @@
 #include "LwipWrapper.h"
 #include "RxBuffer.h"
 #include "SendPool.h"
+#include "lwip/tcp.h"
 
 #define TAG "AsyncConnection"
 
 #define CONFIG_ASYNC_POLL_TIME  1
+
+/// @brief 对端端口；连接未建立时返回 0
+uint16_t AsyncConnection::GetRemotePort()
+{
+    return pcb_ ? pcb_->remote_port : 0;
+}
+
+/// @brief 对端 IPv4（网络字节序）
+/// @note 连接尚未建立或非 IPv4 时返回 0
+uint32_t AsyncConnection::GetRemoteIp() const
+{
+    return pcb_ ? ip_addr_get_ip4_u32(&pcb_->remote_ip) : 0;
+}
+
+/// @brief 设置是否禁用 Nagle
+/// @note 连接建立前只记录，建立后立即作用于 PCB
+void AsyncConnection::SetNoDelay(bool nodelay)
+{
+    nodelay_ = nodelay;
+    if (!pcb_) return;      // 连接尚未建立，等 Init 后再生效
+    if (nodelay) {
+        tcp_nagle_disable(pcb_);
+    } else {
+        tcp_nagle_enable(pcb_);
+    }
+}
 
 
 /// @brief 设置数据接收处理模式

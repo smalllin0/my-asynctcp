@@ -5,9 +5,10 @@
 #include "esp_log.h"
 #include "lwip/tcp.h"
 #include "LwipWrapper.h"
-#include "RxBuffer.h"      // 扫描任务要直接读 buffer_link_ 的成员
-#include "my_sysInfo.h"     // poll 体的超时判定
+#include "RxBuffer.h"      
+#include "my_sysInfo.h"     
 #include <atomic>
+#include <cstdio>
 #include <new>
 
 #define TAG "AsyncServer"
@@ -15,6 +16,8 @@
 AsyncServer::AsyncServer(ip_addr_t addr, uint16_t port)
     : port_(port), addr_(addr)
 {
+    std::snprintf(worker_name_, sizeof(worker_name_), "Tcp%u", static_cast<unsigned>(port));
+
     owner_.ctx          = this;
     owner_.wake_handler = [](void* ctx) { return static_cast<AsyncServer*>(ctx)->WakeTcpHandler(); };
 }
@@ -109,19 +112,18 @@ void AsyncServer::End()
     stopping_.store(true, std::memory_order_release);
 
     // 2. 停止排队中的扫描任务
-    //    重排多了一个窗口：Clear 看不见"正在执行的那一个"，而它结束前会把节点
-    //    挂回队尾 —— 节点落在 Clear 之后残留，等 registry_ 释放后再跑就是 UAF。
-    //    这里反复"清一次 + 给它一拍"，直到 scan_running_ 落地（任务看到 stopping_
-    //    会自行返回 false），最后再无条件归零兜底。
     auto& bg = MyBackground::GetInstance();
-    bg.Clear(kTcpWorkerName);
+    bg.Clear(worker_name_);
     if (!bg.OnBackgroundThread()) {
-        // 等的是"节点还有没有"，不是"标记有没有交还"：任务在收尾时会先撒手再
-        // 复查（此时标记为 false 但节点还活着），只看标记会在它遍历 registry_
-        // 时提前放行，后面 Release() 就是 UAF。
-        for (int i = 0; i < 500 && scan_nodes_.load(std::memory_order_acquire) != 0; ++i) {
+        // 等待正在运行的任务结束（防止End立即析构）
+        int wait_ms = 0;
+        while (scan_nodes_.load(std::memory_order_acquire) != 0) {
+            if (++wait_ms > 500) {
+                ESP_LOGW(TAG, "%s 等待扫描收尾超时，仍有 %u 未析构", worker_name_,
+                         (unsigned)scan_nodes_.load(std::memory_order_relaxed));
+                break;
+            }
             vTaskDelay(pdMS_TO_TICKS(1));
-            bg.Clear(kTcpWorkerName);
         }
     }
     scan_running_.store(false, std::memory_order_release);
@@ -157,9 +159,7 @@ struct AsyncServer::AcceptTask : BgTask {
     struct Data {
         AsyncServer*        server;
         AsyncConnection*    conn;
-        /// 是否已经进入过 Run（= 交给业务）。等价于基类被删掉的 executed：
-        /// 只有"排上队但没来得及跑就被 Clear"才需要在这里代为关连接。
-        bool                delivered{false};
+        bool                delivered{false};   // "排上队但没来得及跑就被 Clear"才需要在这里代为关连接。
     };
     AcceptTask(AsyncServer* s, AsyncConnection* c) {
         emplace<Data>(s, c);
@@ -185,17 +185,11 @@ struct AsyncServer::AcceptTask : BgTask {
         auto* d = get<Data>();
         if (!d) return false;
 
-        // 一进 Run 就算交付：业务回调已经能拿到 conn，此时析构不该再代关连接。
-        // 放在回调之前，与旧 executed（Invoke 内、Run 之前置位）的时序保持一致。
         d->delivered = true;
-        
         auto* server = d->server;
         auto* conn = d->conn;
-        if(server->on_accept_) server->on_accept_(server->on_accept_arg_, conn);
+        if (server->on_accept_) server->on_accept_(server->on_accept_arg_, conn);
 
-        // 补一次接收：连接接管前到达的字节已经在 buffer_link_ 里了，
-        // 那时 on_data_ / on_rx_wake_ 还是空，扫描只能把它们留在缓冲里。
-        // 业务回调刚装好，这里叫一轮扫描把它们交付出去。
         conn->Pend(kWorkRecv);
         return false;
     }
@@ -204,24 +198,24 @@ struct AsyncServer::AcceptTask : BgTask {
 /// @brief 唤醒事件处理进程
 bool AsyncServer::WakeTcpHandler()
 {
-    // 正在停止：一律不接。返回 false 让调用方按"没人会处理"处理
-    // （tcp_err 那条路会就地清理，其余路径靠 tcp_poll 兜底即可）
     if (stopping_.load(std::memory_order_acquire)) return false;
 
-    // 已经排上或者正在跑
+    // 在队 or 在跑
     if (scan_running_.exchange(true, std::memory_order_acq_rel)) return true;
 
     // 先计数再排队：节点可能在 Schedule 返回前就被后台跑完并析构，
     // 计数必须提前加，否则那次析构会把计数减成负值
     scan_nodes_.fetch_add(1, std::memory_order_acq_rel);
 
-    if (!MyBackground::GetInstance().Schedule(kTcpWorkerName,
-                                              &AsyncServer::TcpScanTask,
-                                              &AsyncServer::DropTcpScan,
-                                              this)) {
+    if (!MyBackground::GetInstance().Schedule(
+        worker_name_,
+        &AsyncServer::TcpScanTask,
+        &AsyncServer::DropTcpScan,
+        this)) 
+    {
         scan_nodes_.fetch_sub(1, std::memory_order_acq_rel);
         scan_running_.store(false, std::memory_order_release);
-        ESP_LOGE(TAG, "%s 调度失败", kTcpWorkerName);
+        ESP_LOGE(TAG, "%s 调度失败", worker_name_);
         return false;
     }
     return true;
@@ -245,56 +239,40 @@ bool AsyncServer::TcpScanTask(void* arg)
     auto* server = static_cast<AsyncServer*>(arg);
     if (!server) return false;
 
-    // 停止中：registry_ 可能正在被释放，再遍历就是 UAF，直接退场。
-    // 标记不由这里交还 —— 节点析构时 DropTcpScan 会按计数判断"是不是最后一个"
-    if (server->stopping_.load(std::memory_order_acquire)) {
-        return false;
-    }
+    // 一但停止，不再扫描
+    if (server->stopping_.load(std::memory_order_acquire)) return false;
 
     bool more = false;
     server->registry_->ForEachLive([server, &more](AsyncConnection* conn) {
-        // 一位都没有：这条连接这轮没事，连计数都不用动
+        // 1.1 当前连接没有任务要处理
         if (!(conn->Work() & kScanMask)) return;
 
         conn->IncPending();     // 进场：本轮内这条连接不会被回收
 
-        // TakeWork 返回的是"摘之前"的整字，必须与自己的掩码相与才是这一位。
-        // 不掩的话返回的整字里带着别的位，下面的判断全被污染 —— 尤其
-        // fatal：kWorkPoll 一旦被当成终结位，PollHandler 就再也不会跑
-        //（接收超时、兜底重驱动、on_poll 三条一起失效）。
-
-        // ① 建立：必须最先。业务要先拿到连接对象，同一轮的数据交付才有
-        //    落点；"刚连上就出错"时也保证 on_error_ 有对象可清
+        // 1.2 建立任务处理（错误、关闭、连接建立）
         const uint32_t connected = conn->TakeWork(kWorkConnected) & kWorkConnected;
         if (connected) server->ErrorHandler(conn, connected);
 
-        // ② 收：交付已到的字节 / 对 kPull 持有者响门铃
+        // 2.2 接收任务处理
         if (conn->TakeWork(kWorkRecv) & kWorkRecv) server->RecvHandler(conn);
 
-        // ③ 发：摊 ACK、续发，池空则通知 on_drain
+        // 2.3 发：摊 ACK、续发，池空则通知 on_drain
         if (conn->TakeWork(kWorkSent) & kWorkSent) server->SentHandler(conn);
 
-        // ④ 先摘出终结位，处理放到最后 —— 轮询要靠它判断还该不该跑
-        const uint32_t fatal = conn->TakeWork(kWorkError | kWorkClose)
-                             & (kWorkError | kWorkClose);
+        // 2.4 先摘出终结位，处理放到最后 —— 轮询要靠它判断还该不该跑
+        const uint32_t fatal = conn->TakeWork(kWorkError | kWorkClose) & (kWorkError | kWorkClose);
 
-        // ⑤ 轮询：接收超时、兜底重驱动、业务 on_poll
-        //    连接已经出错 / 收到 FIN 就不再驱动：pcb 早没了，超时判定和
-        //    on_poll 只会对着一条死连接空转（tcp_err 那条路里 pcb_ 已经
-        //    被置空、状态已是 k_Closed）。位照样摘掉，不留在连接上。
+        // 2.5 轮询：接收超时、兜底重驱动、业务 on_poll
         const bool polled = (conn->TakeWork(kWorkPoll) & kWorkPoll) != 0;
         if (polled && !fatal) server->PollHandler(conn);
 
-        // ⑥ 错 / 关：终结性事件，压到最后 —— 先把能交付的字节交付完再
-        //    收尾，也不让 on_poll 这类回调打在一个已经死掉的 pcb 上。
-        //    kWorkClose 没有正文：Finish 里那次 TryClose 就是它的全部
+        // 2.6 错 / 关：终结性事件
         if (fatal) server->ErrorHandler(conn, fatal);
 
-        // 收尾之前读一次"还剩什么"：业务回调里可能又 Pend 了。
-        // 必须放在 Finish 之前 —— 之后对象可能已被 DeferRecycle 复用到别的连接上
+        // 3. 前面的任务是否再次被发起
         if (conn->Work() & kScanMask) more = true;
 
-        Finish(conn);                              // DecPending → TryClose → TryRelease
+        Finish(conn);  
     });
 
     // 遍历途中被停服：不重排，交给析构（DropTcpScan）交还标记
@@ -315,8 +293,7 @@ bool AsyncServer::TcpScanTask(void* arg)
     return false;
 }
 
-/// @brief 是否还有连接欠着扫描位
-/// @note 用 ForEachLive 走一遍：只看不摘，代价是一次指针追逐，只在收尾时调一次
+/// @brief 是否还有事件没有处理
 bool AsyncServer::AnyPendingWork() const
 {
     bool has = false;
@@ -408,8 +385,7 @@ void AsyncServer::ErrorHandler(AsyncConnection* conn, uint32_t work)
     SendPool::GetInstance().Clear(conn);
 
     if (conn->on_error_) {
-        conn->on_error_(conn->on_error_arg_,
-                        conn->err_code_.load(std::memory_order_acquire));
+        conn->on_error_(conn->on_error_arg_, conn->err_code_.load(std::memory_order_acquire));
     }
 }
 
@@ -433,9 +409,8 @@ void AsyncServer::DropTcpScan(void* arg)
 err_t AsyncServer::AcceptCb(void* ctx, tcp_pcb* pcb, err_t err)
 {
     auto* server = reinterpret_cast<AsyncServer*>(ctx);
-    if (!pcb) {
-        return ERR_ABRT;
-    }
+    if (!pcb) return ERR_ABRT;
+
     if (err != ERR_OK) {
         tcp_abort(pcb);
         return ERR_ABRT;

@@ -4,34 +4,12 @@
 
 核心设计目标：**lwIP tcpip 线程与业务后台线程彻底解耦**。所有 lwIP 回调只做三件事——收数据、记长度、置待办位；真正的业务回调（连接建立 / 数据到达 / 发送完成 / 错误 / 轮询 / 归还）全部由 `AsyncServer` 的**一条扫描任务**（唯一唤醒入口 `ConnOwner::wake_handler`）在 `MyBackground` 后台线程统一执行。因此业务侧可以在回调里做解析、分配内存、继续 `Append`，而不会阻塞协议栈。
 
-- 版本：`1.4.0`（依赖 IDF >= 5.4、`my-background` >= 2.0.0、`my-linklist` >= 1.2.0、`my-sysinfo` >= 1.0.0）
-- 适用范围：**仅服务端**（accept 路径）。客户端主动连接入口已移除，见 [已知限制](#已知限制与注意事项)。
-
----
-
-## 目录
-
-- [特性](#特性)
-- [目录结构](#目录结构)
-- [架构与线程模型](#架构与线程模型)
-- [核心组件](#核心组件)
-- [扫描任务与事件位](#扫描任务与事件位)
-- [连接状态机](#连接状态机)
-- [快速开始](#快速开始)
-- [API 参考](#api-参考)
-- [关键流程](#关键流程)
-- [线程安全与调用约束](#线程安全与调用约束)
-- [配置项](#配置项)
-- [已知限制与注意事项](#已知限制与注意事项)
-- [待办](#待办)
-- [FAQ](#faq)
-
 ---
 
 ## 特性
 
 | 特性 | 说明 |
-| --- | --- |
+| :-: | --- |
 | 全异步回调 | lwIP 回调零阻塞；业务回调统一在后台线程派发 |
 | 对象池复用 | `ConnPool`（进程级单例，free / defer / doomed 三链）供所有连接共用，运行期不反复 `new/delete` |
 | 活连接分域 | `ConnRegistry`（32 槽/段 + 32 位 live 位图）每个持有者一份：只扫自己的连接，拿不到别人的指针 |
@@ -45,21 +23,23 @@
 | 接收超时 | `SetRxTimeout()` + `tcp_poll`，空闲连接自动关闭 |
 | 兜底推进 | `PollHandler` 每 poll 周期检查一次：池里有货就 `Flush()`，池空就补一次 `OnDrain` |
 | 扫描式分发 | 事件只在连接上置位，一趟遍历把所有位摘走；任务数与事件数、连接数都无关 |
+| 字节流抽象 | `net::ITransport` 把「一条连接」压缩成 `Append/Flush/Close` + 三个回调，上层（HTTP / WS）不用 include 任何 `lwip/` 头 |
 
 ---
 
 ## 目录结构
 
 ```
-include/                    ← 公开头（INCLUDE_DIRS）：对被依赖方可见，共 4 个
+include/                  公开头（INCLUDE_DIRS）
 ├── AsyncConnection.h     连接对象：状态机、槽位、ConnOwner、发送/拉取接口
 ├── AsyncServer.h         服务端：Begin/End、扫描任务、唯一唤醒入口（登记表以指针持有）
-├── PoolNode.h            通用池节点的侵入式 next（ObjPool 使用）
-└── ObjPool.h             通用对象池模板（被 my-asyncwebserver 的 RequestPool 复用）
+├── ITransport.h          字节流抽象（namespace net）：上层只要这个，不碰 lwIP
+└── ObjPool.h             通用对象池模板 + 池节点 PoolNode（被 my-asyncwebserver 的 RequestPool 复用）
 
-src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编译单元看不到
+src/                      内部实现（PRIV_INCLUDE_DIRS）
 ├── AsyncConnection.cc    lwIP 回调、Init、关闭/归还、Append/Flush、pull 接口
 ├── AsyncServer.cc        accept、扫描任务、四个处理体、AcceptTask
+├── ConnTransport.h / .cc  net::ConnTransport + net::WrapConnection（适配器，内部）
 ├── ConnPool.h / .cc      连接对象池（单例）：free / defer / doomed 三链 + 收缩定时器 + 清道夫任务
 ├── ConnRegistry.h / .cc  活连接登记表：段链 + live 位图（每个持有者一份）
 ├── SendPool.h / .cc      全局发送管理池：空闲链 + 每连接发送链 + ACK 推进
@@ -72,18 +52,42 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 > `AsyncServer.h` 只以前置声明 + 指针持有 `ConnRegistry`，把实现留在私有头里。
 >
 > 方向是单向的：`src/` 下的头可以 include 公开头，反之不行。
+>
+> **不向公开头泄漏 lwIP 内部结构**：`AsyncConnection.h` / `AsyncServer.h` 只 include
+> `lwip/err.h`（`err_t`、`ERR_OK`）与 `lwip/ip_addr.h`（`ip_addr_t` 是值成员），
+> `tcp_pcb` / `pbuf` 一律**前向声明**。真正摸 PCB 的三个成员函数
+> （`GetRemotePort` / `GetRemoteIp` / `SetNoDelay`）因此改为在 `.cc` 里实现，
+> 代价是它们不再是内联——但这三个都只在连接建立时调用一次，不在热路径上。
+> 公开头里不再出现 `lwip/tcp.h`，更不出现 `lwip/priv/tcpip_priv.h`（后者是 lwIP 内部私有头，
+> 本来就不该被组件接口引用）。
+>
+> **适配器为什么是内部的**：`ConnTransport` 只是「`AsyncConnection` → `net::ITransport`」的
+> 一层薄翻译，上层要的是接口，不是这个类。所以对外只暴露工厂 `net::WrapConnection(conn)`，
+> 类本身留在 `src/`。这样即使以后换成别的适配实现（例如带缓冲的），上层也不用重编。
+>
+> **这两个类为什么不用 Pimpl**：`HttpServer` 那种 Pimpl 换来的是「头文件里只留一行
+> `unique_ptr<Impl>`」，适合对象数量少、`Impl` 里塞着重依赖（mbedTLS 上下文、handler 容器）的场合。
+> `AsyncConnection` 恰恰相反，它是**池化对象**——`ConnPool` 存在的意义就是避免频繁 new/delete，
+> Pimpl 会让每次池分配多一次 `new Impl`，把池的收益吃掉一半，还让 `Work()` / `Pend()` /
+> `TakeWork()` 这些扫描热路径多一层间接寻址。
+>
+> 更关键的是：Pimpl 只能隐藏**私有成员的布局**，隐藏不了**公开签名里的外部类型**
+> （`ErrorCb(void*, err_t)`、`AsyncServer(ip_addr_t)`）。而这里要达成的目标——公开头不泄漏 lwIP
+> 的 PCB 定义——用「前向声明 `tcp_pcb` / `pbuf` + 三个摸 PCB 的成员函数 out-of-line」就够了，
+> 成本比 Pimpl 低一个量级。另外 `AsyncConnection` 与 `ConnPool` / `ConnRegistry` / `SendPool`
+> 是 `friend` 互访关系，Pimpl 会让这层访问全部断掉，得在 `Impl` 上重开一堆访问器。
 
 外部依赖：
 
 | 组件 | 用途 | 位置 |
-| --- | --- | --- |
+| :-: | :-: | :-: |
 | `my-background` | 后台任务队列（`Schedule` / `Clear`） | `REQUIRES` |
 | `my-sysinfo` | `SystemInfo::GetMsSinceStart` / `Timeout` | `PRIV_REQUIRES` |
 | `lwip` / `freertos` / `esp_netif` / `esp_timer` | 协议栈与系统设施 | `REQUIRES` |
 
 ---
 
-## 架构与线程模型
+## 组件模型
 
 ```
             ┌──────────────────────── lwIP tcpip 线程 ────────────────────────┐
@@ -98,7 +102,7 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
                    │  MyBackground 队列
                    ▼
             ┌──────────────────── MyBackground 后台线程 ──────────────────────┐
-            │  TcpWorker（扫描） / TcpAccept（建连一次） / DrainTcpPool（析构）  │
+            │  Tcp<port>（扫描） / TcpAccept（建连一次） / DrainTcpPool（析构）  │
             │      │  每轮：ForEachLive → Work() & kScanMask 快筛               │
             │      │        → IncPending → TakeWork 逐位处理 → Finish           │
             │      ├─► on_accept_ / on_data_ / on_error_ / on_poll_           │
@@ -115,7 +119,7 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 **三类执行上下文，职责严格分离：**
 
 | 上下文 | 允许做的事 | 禁止做的事 |
-| --- | --- | --- |
+| :-: | :-: | :-: |
 | lwIP tcpip 线程 | 挂 pbuf、`tcp_recved`、`pbuf_free`、置待办位、`tcp_accept` | 业务回调、`LwipApiCall`（自死锁）、`~AsyncConnection` |
 | MyBackground 后台线程 | 全部业务回调、`Append/Flush/Close`、`SendPool` 操作、析构连接 | 直接操作 `pcb_`（必须经 `LwipApiCall`） |
 | 业务线程（app_main 等） | 公共 API；`Begin/End`；`WaitDrained` | 直接读写连接内部成员 |
@@ -123,14 +127,61 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 组件用到的后台任务名：
 
 | 任务名 | 谁排的 | 何时排 | 参数 |
-| --- | --- | --- | --- |
-| `TcpWorker` | `AsyncServer::WakeTcpHandler()` | 连接置位后叫一声；`scan_running_` 保证同时最多一棒；遍历后又攒出活就返回 `true` 重排（不另排一棒） | `AsyncServer*` |
+| :-: | :-: | :-- | :-: |
+| `Tcp<port>` | `AsyncServer::WakeTcpHandler()` | 连接置位后叫一声；`scan_running_` 保证同时最多一棒；遍历后又攒出活就返回 `true` 重排（不另排一棒） | `AsyncServer*` |
 | `TcpAccept` | `AsyncServer::AcceptCb()` | 每次 accept 一条连接排一次；单次交付，返回 `false` | `server* + conn*` |
 | `DrainTcpPool` | `ConnPool::ScheduleDrain()` | doomed 链非空时排；清完还有（销毁期间又被 doom / 遍历在跑被跳过）就返回 `true` 重排 | `ConnPool*` |
 
-> `TcpWorker` 是**按名字**清理的（`End()` 里 `bg.Clear("TcpWorker")`）。多个 `AsyncServer` 共存时
-> 它们共用这个名字，停一个服务会顺带清掉别的服务**尚未开始执行**的那一棒——对方不会永久停摆
->（位还在，下一次 `tcp_poll` 会再叫醒），只是少扫一轮。详见[已知限制](#已知限制与注意事项)。
+> 扫描任务名是**按端口生成的**（构造时 `"Tcp<port>"`，如 `Tcp80`），`End()` 用 `bg.Clear(worker_name_)`只清自己那一棒。这一点很关键：`Clear` 是按名字过滤的，若多个 `AsyncServer` 共用同一个名字，停 A 会顺带摘掉 B 排队中的扫描节点（B 不会永久停摆，但那一轮事件要等 `tcp_poll` 兜底）。`AsyncUdp` 的 `"udp<port>"` 出于同样的原因。
+
+---
+
+## 字节流抽象（`net::ITransport`）
+
+`AsyncConnection` 是网络连接的具体实现的对象：能收能发、能查状态、能拿 pcb。上层应用（ HTTP /WebSocket 会话）并不需要这些——它只需要「把字节交出去、收到的字节递回来」。
+
+`net::ITransport` 就是对字节流的抽象：
+
+```cpp
+namespace net {
+class ITransport {
+    bool   Append(const void* data, size_t len, uint8_t flags = 0,
+                  AppendDone cb = nullptr, void* ctx = nullptr);  // false = 队列满
+    size_t Flush();
+    void   Close();
+    void   SetRxTimeout(uint16_t seconds);
+
+    void DataCallback (DataFn   cb, void* ctx);   // 收到字节
+    void DrainCallback(DrainFn  cb, void* ctx);   // 发完了，可以继续
+    void ClosedCallback(ClosedFn cb, void* ctx);  // 底层已回收，此后不得再用
+
+    bool     IsTls() const;
+    uint32_t PeerIp() const;      // 网络字节序
+    uint16_t PeerPort() const;
+};
+}
+```
+
+获取方法：
+
+```cpp
+#include "ITransport.h"
+
+net::ITransport* t = net::WrapConnection(conn);   // 明文 TCP
+// 上层只认 ITransport*，HTTPS 那边由 my-tls 提供同名接口的实现
+```
+
+三条必须遵守的语义：
+
+| 语义 | 含义 |
+|:-:|---|
+| **`Append` 返回 `false` 就是背压** | 发送池满。调用方必须原地保住这块数据，等 `DrainCallback` 来了再重试，**不能**当作已发送 |
+| **回调式而非阻塞式** | 没有 `read()/write()`。数据到达与队列排空都是回调，全部在 `MyBackground` 线程上执行 |
+| **回调可用 `nullptr` 摘掉** | 这是"会话被回收"与"连接被回收"两条生命周期解耦的前提 |
+
+所有权：`WrapConnection()` 返回的对象由**调用方 `delete`**；它的析构只摘回调，**不关闭** `conn` —— 连接是 `AsyncServer` / 连接池的资产，会话只是观察者之一。
+
+`IsTls()` 在这里恒为 `false`。TLS 版本的适配器（`net::WrapTls`）住在 `my-tls`，因为它需要依赖 `TlsConnection`；两个适配器对上层是同一种东西。
 
 ---
 
@@ -138,12 +189,12 @@ src/                        ← 内部实现（PRIV_INCLUDE_DIRS）：外部编�
 
 ### 1. `AsyncConnection` — 连接对象
 
-不再继承 `PoolNode`：池的链指针是私有成员 `next_`，只有 `ConnPool` 是友元，连接头文件不必暴露池的实现。
+`ConnPool` 是友元，连接头文件不暴露池的实现。
 
 - **回调注册**：`OnData / OnError / OnPoll / OnRelease / OnDrain / OnRxWake`，全部是「函数指针 + `void*` 上下文」，零 `std::function` 开销。`OnConnect` 的注册入口目前被注释（无客户端路径）。
 - **发送**：`Append()` 只入 `SendPool`；带 `TCP_WRITE_FLAG_COPY` 时顺带 `Flush()` 一次。
 - **关闭**：`Close()` = 切状态 + `Flush()` + 试关；真正的 `tcp_close` 在 `TryClose()` 三条件齐备时执行。
-- **诊断**：`GetRemotePort()`（仅此一个只读接口）。
+- **诊断**：`GetRemotePort()` / `GetRemoteIp()` 两个只读接口（后者返回网络字节序）。
 
 **`ConnOwner` —— 连接与持有者的唯一纽带**
 
@@ -155,9 +206,7 @@ struct ConnOwner {
 };
 ```
 
-连接只认识这张表，不认识 `AsyncServer`。`Init(pcb, registry, owner)` 时填入，`Pend()` 只管叫 `Wake()`。
-用函数指针而不是虚函数，是因为对象走 placement new + 固定槽复用，装 vptr 不划算；
-只有一个 `wake_handler`，是因为"置了哪几位"已经记在 `work_` 上，唤醒只需要说"有活了"。
+连接只认识这张表，不认识 `AsyncServer`。`Init(pcb, registry, owner)` 时填入，`Pend()` 只管叫 `Wake()`。用函数指针而不是虚函数，是因为对象走 placement new + 固定槽复用，装 vptr 不划算；只有一个 `wake_handler`，是因为"置了哪几位"已经记在 `work_` 上，唤醒只需要说"有活了"。
 
 ### 2. 发送池 `SendPool` — 空闲链 + 每连接发送链
 
@@ -184,7 +233,7 @@ conn B  ──→ [ ]
 ```
 
 | 接口 | 复杂度 | 说明 |
-| --- | --- | --- |
+| :-: | :-: | --- |
 | `Append(conn, …)` | O(1) | 空闲链摘头 → 挂到 `conn->tx_tail_`；空闲链空即返回 `false`，**不打日志** |
 | `Ack(conn, size)` | O(本连接块数) | 一趟走完本连接链，整块确认完的摘下，出锁后逐块 `Finish()` |
 | `Clear(conn)` | O(本连接块数) | 整链摘下，出锁后逐块 `Finish()` 并压回空闲链 |
@@ -268,9 +317,7 @@ ReapPoolStep ──► doomed_ ──► DrainTcpPool 任务：~AsyncConnection 
 `Attach()` 的发布顺序是「先写槽指针，再置位」，反过来的话读者会看到"位是新的、指针还是空的"，把连接漏掉。
 `ForEachLive` 快照位图后对槽位**判空**，防御"位比指针新"的中间态。
 
-> 「有没有遍历在跑」的计数器是**全局静态**的（`ConnRegistry::Scanning()`），不能按表分开：
-> 对象缓存是共享的，任何一处遍历期间放出来的复用对象都可能被那条遍历的旧快照认错。
-> `CommitRecycle` / `DestroyDoomed` / `Release` 都用它做闸门。
+> 「有没有遍历在跑」的计数器是**全局静态**的（`ConnRegistry::Scanning()`），不能按表分开：对象缓存是共享的，任何一处遍历期间放出来的复用对象都可能被那条遍历的旧快照认错。`CommitRecycle` / `DestroyDoomed` / `Release` 都用它做闸门。
 
 ### 7. `AsyncServer` — 服务端
 
@@ -280,9 +327,10 @@ ReapPoolStep ──► doomed_ ──► DrainTcpPool 任务：~AsyncConnection 
 
 ```
 1. stopping_ = true                  ← 此后 Pend 唤醒一律失败、AcceptCb 直接 abort
-2. bg.Clear("TcpWorker")             ← 摘掉排队中的那一棒
-   等 scan_nodes_ 归零                 ← 正在执行的那一棒看到 stopping_ 会返回 false 退场，
-   每拍再 Clear 一次                    不给它把自己重排回队尾的机会
+2. bg.Clear(worker_name_)            ← 摘掉排队中的那一棒（"Tcp<port>"，只清自己），
+                                       并给正在跑的那一棒打 cancelled（它的重排作废）
+   等 scan_nodes_ 归零                 ← 节点析构时 DropTcpScan 才减计数，所以这里等的是
+                                       "当前这一棒收尾"（≤1 趟遍历），不再循环补清
    scan_running_ = false             ← 兜底归零
 3. LwipApiCall：tcp_accept(nullptr) + tcp_close(监听 pcb)
 4. registry_->CloseAll()             ← 每条连接 Shutdown()
@@ -290,16 +338,11 @@ ReapPoolStep ──► doomed_ ──► DrainTcpPool 任务：~AsyncConnection 
    registry_->Release()              ← 放段；有残留则强制销毁
 ```
 
-第 2 步是 requeue 之后必须补的：`Clear()` 看不见"正在执行的那一个"，而它结束前会把节点
-挂回队尾 —— 节点落在 `Clear()` 之后残留，等第 4 步 `registry_->Release()` 之后再跑就是 UAF。
+第 2 步是 requeue 之后必须补的：`Clear()` 看不见"正在执行的那一个"，而它结束前会把节点挂回队尾 —— 节点落在 `Clear()` 之后残留，等第 4 步 `registry_->Release()` 之后再跑就是 UAF。
 
-等的是**节点计数 `scan_nodes_` 归零**，不是 `scan_running_`：任务在收尾时会先 `store(false)`
-交还标记、再去复查一遍 registry，这段窗口里标记是 false 但节点还活着。只看标记就会在它
-遍历 `registry_` 的时候提前放行。
+等的是**节点计数 `scan_nodes_` 归零**，不是 `scan_running_`：任务在收尾时会先 `store(false)`交还标记、再去复查一遍 registry，这段窗口里标记是 false 但节点还活着。只看标记就会在它遍历 `registry_` 的时候提前放行。
 
-计数还有个作用：收尾"交还 → 复查 → 抢回"失败时，说明已经有新的一棒被排出来了，旧节点析构
-不能把新节点持有的标记抹掉（否则新节点在"无人持有"状态下扫描，同样会导致上面的提前放行）。
-`DropTcpScan` 只在 `scan_nodes_` 减到 0 时才清 `scan_running_`。
+计数还有个作用：收尾"交还 → 复查 → 抢回"失败时，说明已经有新的一棒被排出来了，旧节点析构不能把新节点持有的标记抹掉（否则新节点在"无人持有"状态下扫描，同样会导致上面的提前放行）。`DropTcpScan` 只在 `scan_nodes_` 减到 0 时才清 `scan_running_`。
 
 accept 成功后的路径（全在 tcpip 线程）：池里取对象 → `Init()`（挂 lwIP 回调、清全部状态）→ `SetNoDelay` → 置 `k_Established` → `IncPending()` → 排 `TcpAccept` 到后台。排不上就 `LwipRawClose` + 置 `k_Closed` + `DecPending` + `DeferRecycle`，不泄漏 pcb。
 
@@ -312,7 +355,7 @@ accept 成功后的路径（全在 tcpip 线程）：池里取对象 → `Init()
 连接上只有一组待办位（`WorkBit`），lwIP 回调 `Pend(bits)` 置位并叫醒；扫描任务不带连接指针，一趟遍历把每条连接欠的位一次摘走。
 
 | 位 | 值 | 谁置 | 处理体 | 处理内容 |
-| --- | --- | --- | --- | --- |
+| :-: | :-: | :-: | :-: | --- |
 | `kWorkRecv` | `1<<0` | `tcp_recv` / `tcp_poll` | `RecvHandler` | push：整链交付 `on_data_`；pull：缓冲区非空则 `on_rx_wake_` |
 | `kWorkSent` | `1<<1` | `tcp_sent` | `SentHandler` | 把 `ack_tx_bytes_` 摊到 chunk 上 → 池空 `on_drain_`，否则 `Flush()` |
 | `kWorkPoll` | `1<<2` | `tcp_poll` | `PollHandler` | 接收超时 `Close()` + 兜底重驱动 + `on_poll_` |
@@ -472,7 +515,7 @@ extern "C" void app_main(void)
 ### `AsyncServer`
 
 | 接口 | 线程 | 说明 |
-| --- | --- | --- |
+| --- | :-: | --- |
 | `AsyncServer(ip_addr_t addr, uint16_t port)` / `AsyncServer(uint16_t port)` | 任意 | 后者等价于 `0.0.0.0` |
 | `Begin()` | 非 tcpip | 建监听 pcb 并挂 accept；重复调用报错 |
 | `End()` | 非 tcpip | 四步停服，最长阻塞约 500ms（`WaitDrained`） |
@@ -483,7 +526,7 @@ extern "C" void app_main(void)
 ### `AsyncConnection`
 
 | 接口 | 线程 | 说明 |
-| --- | --- | --- |
+| --- | :-: | --- |
 | `Append(data, len, apiflags, cb, ctx)` | 非 tcpip | 入发送池；带 `COPY` 时立即 `Flush()`；状态不允许或池满返回 `false` |
 | `Flush()` | 非 tcpip | 把本连接在池中的待发数据写进 lwIP 并 `tcp_output`，返回本次写入字节数 |
 | `Close()` | 非 tcpip | 发起关闭：切半关闭态 → `Flush()` → `TryClose()`；重复调用幂等 |
@@ -492,11 +535,12 @@ extern "C" void app_main(void)
 | `OnData / OnError / OnPoll / OnDrain / OnRxWake` | 任意 | 注册业务回调（`Init()` 时全部清空） |
 | `OnRelease(cb, arg)` | 任意 | 连接即将归还池时回调；`arg` 必填 |
 | `GetRemotePort()` | 任意 | 对端端口（`pcb_` 为空返回 0） |
+| `GetRemoteIp()` | 任意 | 对端 IPv4，**网络字节序**（`pcb_` 为空或非 IPv4 返回 0） |
 
 ### 拉取模式（`kPull`，给 TLS / BIO 这类自己控节奏的持有者）
 
 | 接口 | 线程 | 说明 |
-| --- | --- | --- |
+| --- | :-: | --- |
 | `SetRxMode(RxMode_t)` | 非 tcpip | `kPush`（默认）/ `kPull`；切成 `kPull` 会立刻补一次门铃，把已缓冲字节交出去 |
 | `Peek(dst, len)` | 任意 | 只读不取 |
 | `Read(dst, len)` | 任意 | 取走并累加 `ack_rx_bytes_`，**不立刻** `tcp_recved` |
@@ -509,7 +553,7 @@ extern "C" void app_main(void)
 ### 待办位协议（`AsyncServer` 内部使用，公开以免私有头泄漏）
 
 | 接口 | 说明 |
-| --- | --- |
+| :-: | --- |
 | `Pend(bits)` | 置位 + `ConnOwner::Wake()`；返回 `false` 表示入队失败（队列满 / 正在停服） |
 | `Work()` | 读当前位（只看不摘） |
 | `TakeWork(mask)` | `fetch_and(~mask)`，**返回摘之前的值**，与 `mask` 相与才是本次拿到的位 |
@@ -581,7 +625,7 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 ### 组件 Kconfig（`menuconfig → MyAsyncTcp组件配置`）
 
 | 宏 | 默认值 | 范围 | 含义 |
-| --- | --- | --- | --- |
+| --- | :-: | :-: | --- |
 | `CONFIG_SERVER_BACKLOG_LEN` | 32 | — | `tcp_listen_with_backlog` 的等待队列长度 |
 | `CONFIG_SEND_POOL_CHUNK` | 24 | 16 ~ 32 | 全局发送管理块上限（所有连接共享） |
 | `CONFIG_CONNECTION_CLEAN_TIME` | 30 | — | 池收缩定时器周期（秒） |
@@ -590,9 +634,9 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 ### 源码内常量
 
 | 常量 | 值 | 位置 | 含义 |
-| --- | --- | --- | --- |
+| :-: | :-: | :-: | --- |
 | `CONFIG_ASYNC_POLL_TIME` | 1 | `src/AsyncConnection.cc` | `tcp_poll` 间隔指数（lwIP 粗定时器 500ms 单位），实测约 500ms |
-| `kTcpWorkerName` | `"TcpWorker"` | `include/AsyncServer.h` | 扫描任务名（`End()` 按名字 Clear） |
+| `AsyncServer::worker_name_` | `"Tcp<端口>"` | `include/AsyncServer.h` | 扫描任务名（构造时按端口生成，`End()` 按名字 Clear；名字必须唯一，否则会跨服务误清） |
 | `AsyncServer::kScanMask` | 全部 6 个位 | `include/AsyncServer.h` | 扫描任务负责的位集合 |
 
 ### 相关的外部配置
@@ -609,39 +653,43 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 
 - **只做服务端**：客户端路径（`AsyncClient`、`LwipConnect`、`LwipDnsResolve`）已移除，`Init(pcb, registry, owner)` 与 `OnConnect` 注册入口均不对外。要扩客户端，需要自己实现 `ConnOwner` + 各自的 `ConnRegistry` + 一条扫描任务 —— 连接侧只认 `ConnOwner`，无需改本组件。
 - **扫描是全表遍历**：`ForEachLive` 走完本表所有段。`CONFIG_LWIP_MAX_ACTIVE_TCP = 16` 时这是上确界；连接数上千时单轮耗时线性增长，届时应改成"只遍历本轮有位的连接"。
-- **多个服务共用扫描任务名**：`End()` 按 `"TcpWorker"` 清理未执行的任务，停 A 会顺带清掉 B 排队中的那一棒。B 不会永久停摆（位不丢、`tcp_poll` 会再叫醒），但会少扫一轮。要彻底隔离得给每个实例不同的任务名。
+- **扫描任务名已按端口隔离**（1.5.0 起）：`End()` 用 `bg.Clear("Tcp<port>")` 只清自己的扫描节点，多服务并存时互不干扰。早期版本用的是固定名 `"TcpWorker"`，停 A 会顺带清掉 B 排队中的那一棒。
+- **`End()` 第 2 步的等待是"节点析构"而不是"标记交还"**：节点要析构时 `DropTcpScan` 才减 `scan_nodes_`；只看 `scan_running_` 会在任务收尾的"先撒手、再复查抢回"窗口里提前放行，随后 `registry_` 被释放就是 UAF。`MyBackground::Clear` 现在会把 `cancelled` 打在正在执行的那一棒上，所以这个等待只覆盖"当前这一棒跑完"（≤1 趟），不再需要循环补清；超时（500ms）只剩"后台线程被别的任务长期占满"这一种成因，超时会打 `ESP_LOGW`。
 - **`WaitDrained` 超时分支只认 `alive_`**：`waited >= timeout` 时返回 `alive_ == 0`，不再检查 `Scanning()`。正常时序下扫描任务已在 `End()` 第 2 步被清，但若扫描恰好正在跑，这里可能提前返回 `true`。
 - **发送池全局共享**：单条连接连续 `Append` 可能占满 24 个 chunk，饿死其他连接；`PollHandler` 的兜底正是为打破这种僵死而设计。`SendPool::Append` 失败时**不打日志**，业务必须检查返回值，否则响应会静默丢失。
 - **池满没有"强制 Flush 后重试"策略**：当前直接返回 `false`（见待办）。
 - **对端不回 ACK 时**：`Close()` 后连接停在 `k_HalfClosedLocal`，靠 lwIP 重传耗尽触发 `tcp_err` 收尾，不会立刻释放。
 - **`last_rx_ms_` 非原子**：只在缓冲区由空转非空时更新，只用于粗粒度超时判定。
-- **诊断接口只有 `GetRemotePort()`**：`GetConnectionState` / `GetMSS` / `GetLocalIp` 等已随接口精简删除；库内状态是 `ConnectionState`，与 lwIP 的 `tcp_state` 不是同一套枚举。
+- **诊断接口只有 `GetRemotePort()` / `GetRemoteIp()`**：`GetConnectionState` / `GetMSS` / `GetLocalIp` 等已随接口精简删除；库内状态是 `ConnectionState`，与 lwIP 的 `tcp_state` 不是同一套枚举。
+  `GetRemoteIp()` 返回**网络字节序**，直接打印需要 `IP2STR` 或 `ntohl`。
 - **TLS 相关状态预留未实现**：`k_TlsHandshaking` / `k_TlsClosing` 只在 `CanFlush()` 里放行，当前版本仅覆盖明文 TCP。
 - **段不回收**：`ConnSeg` 一经分配就留在表里（槽可复用），直到 `ConnRegistry::Release()` 整链释放。
 - **`ConnPool` 单例故意泄漏**：不提供进程级析构，芯片复位即回收。
 
 ---
 
-## 待办
+## ToDo
 
 1. 发送池满时增加可配置策略：先对目标连接 `Flush()` 腾出空间再尝试入池，减少静默失败。
 2. 扫描改为"只遍历本轮有位的连接"（按段汇总位图），摆脱全表遍历。
 3. 多服务共存的扫描任务名隔离（每实例一个名字），消除 `Clear` 的越界影响。
 
 - 问题
-  1. Append只在Copy模式下才Flush
-  2. 池满静默返回false,无背压查询：业务侧写不出“把窗口填满”的循环，加Space()
-  3. HasChunk是全局线性扫描：被PollHandler/SetHandler/TryClos高频调用，加1个conn级原子chunk计数即可O(1)
-  4. Flush在lwip线程持有sendpool全局锁遍历全表：Chunk挂在连接上
-  5. Ack先foreach再erase_if两次加锁
-  6. rx_timeout_second/last_rx_ms非原子跨线程读写
-  7. RecvHandler的if（conn->on_data_依赖一个隐式前提：OnData中添加if(cb) Pend(kWorkRecv)
-  8. tcp_recved只在下一次补
-  9. pollHandler每tick对每条已建立连接调一次on_drain_
+  1. 池满静默返回false,无背压查询：业务侧写不出“把窗口填满”的循环，加Space()
+  2. HasChunk是全局线性扫描：被PollHandler/SetHandler/TryClos高频调用，加1个conn级原子chunk计数即可O(1)
+  3. Flush在lwip线程持有sendpool全局锁遍历全表：Chunk挂在连接上
+  4. Ack先foreach再erase_if两次加锁
+  5. rx_timeout_second/last_rx_ms非原子跨线程读写
+  6. RecvHandler的if（conn->on_data_依赖一个隐式前提：OnData中添加if(cb) Pend(kWorkRecv)
+  7. tcp_recved只在下一次补
+  8. pollHandler每tick对每条已建立连接调一次on_drain_
 
 ---
 
 ## FAQ
+
+**Q：上层会话应该拿 `AsyncConnection*` 还是 `net::ITransport*`？**
+A：拿 `ITransport*`。`AsyncConnection` 是全功能对象（能查状态、能碰 pcb），只适合 `AsyncServer` 的业务回调这一层；再往上（HTTP / WS 会话）一律用 `net::WrapConnection(conn)` 换成语义更窄的字节流。这样同一套会话代码能跑在 TLS 上（那边是 `net::WrapTls`），也不用 include `lwip/tcp.h`。
 
 **Q：`Append` 返回 `true`，但对端没收到数据？**
 A：`Append` 只入池。不带 `COPY` 时必须自己 `Flush()`；带了 `COPY` 但窗口满时数据留在池里，会在下一次 `tcp_sent` 或 `tcp_poll` 时自动推进。

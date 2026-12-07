@@ -1,8 +1,7 @@
 #ifndef MY_ASYNC_CONNECTION_H_
 #define MY_ASYNC_CONNECTION_H_
 
-#include "lwip/tcp.h"
-#include "lwip/priv/tcpip_priv.h"
+#include "lwip/err.h"    // err_t / ERR_OK，轻量，不含 PCB 定义
 #include "my_background.h"
 #include <atomic>
 #include <cstddef>
@@ -15,9 +14,12 @@ class SendPool;
 struct RxBufferLink;
 struct ConnSeg;
 struct Chunk;
+struct tcp_pcb;     // 只以指针持有，无需完整定义
+struct pbuf;        // 同上（接收事件参数）
 
 
-/// @brief 连接生命周期（会话视角，不含 listen 态）
+/// @brief 连接生命周期
+/// @note 会话视角，不含 listen
 enum class ConnectionState : uint8_t {
     // 构造 / 初始化
     k_Idle,               // 对象创建，无 PCB，未 Init
@@ -44,7 +46,8 @@ enum class ConnectionState : uint8_t {
     k_Recycled,           // 归还池，等待复用
 };
 
-/// @brief 连接在槽位表里的位置。一经分配不再变化（除非对象被销毁）
+/// @brief 连接在槽位表里的位置
+/// @note 一经分配不再变化（除非对象被销毁）
 struct ConnSlot {
     ConnSeg* seg{nullptr};   // 所属段
     uint8_t  idx{0};         // 段内槽号
@@ -73,7 +76,7 @@ enum WorkBit : uint32_t {
     kWorkRecv      = 1u << 0,   // 接收链上有数据 / 拉取模式的门铃
     kWorkSent      = 1u << 1,   // tcp_sent：对端确认了若干字节
     kWorkPoll      = 1u << 2,   // tcp_poll 到点
-    kWorkError       = 1u << 3,   // pcb 已失效（RST / abort）
+    kWorkError     = 1u << 3,   // pcb 已失效（RST / abort）
     kWorkClose     = 1u << 4,   // 收到了 FIN，需要推进一步关闭
     kWorkConnected = 1u << 5,   // 主动连接成功（客户端路径）
 };
@@ -110,19 +113,10 @@ public:
                    CompeleteCb cb = nullptr, void* ctx = nullptr);
     size_t  Flush();
 
-    uint16_t  GetRemotePort(){ return pcb_ ? pcb_->remote_port : 0; }
-
+    uint16_t  GetRemotePort();
+    uint32_t  GetRemoteIp() const;
     void SetRxTimeout(uint16_t second) { rx_timeout_second_ = second; }
-    void SetNoDelay(bool nodelay) {
-        nodelay_ = nodelay;
-        if (!pcb_) return;
-        if (nodelay) {
-            tcp_nagle_disable(pcb_);
-        } else {
-            tcp_nagle_enable(pcb_);
-        }
-    }
-    // void OnConnect(ConnectCb cb, void* arg = nullptr) { on_connect_ = cb; on_connect_arg_ = arg; }
+    void SetNoDelay(bool nodelay);
     void OnError(ErrorCb cb, void* arg = nullptr)     { on_error_   = cb; on_error_arg_   = arg; }
     void OnData(DataCb cb, void* arg = nullptr)       { on_data_    = cb; on_data_arg_    = arg; }
     void OnPoll(PollCb cb, void* arg = nullptr)       { on_poll_    = cb; on_poll_arg_    = arg; }

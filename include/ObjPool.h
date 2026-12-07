@@ -4,10 +4,19 @@
 #include <new>
 #include <type_traits>
 #include <cstdio>
-#include "PoolNode.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "freertos/timers.h"
+
+/// @brief 池节点的侵入式 next 指针
+/// @note 需要被池管理的类型继承它即可获得 next 字段。
+///       与 ObjPool 放在同一头里：任何用得上 ObjPool 的地方
+///       必然需要 PoolNode，拆成两个头只会制造"要么都 include、
+///       要么就漏"的隐性依赖。
+template<typename Derived>
+struct PoolNode {
+    Derived* next{nullptr};
+};
 
 /// @brief 默认销毁策略：在调用方上下文就地 delete
 /// @note 若 T 的析构可能阻塞（如 ~AsyncConnection 兜底触发
