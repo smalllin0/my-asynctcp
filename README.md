@@ -2,7 +2,7 @@
 
 基于 **lwIP raw API** 的嵌入式**异步 TCP 服务端**组件，面向 ESP-IDF 等资源受限环境。
 
-核心设计目标：**lwIP tcpip 线程与业务后台线程彻底解耦**。所有 lwIP 回调只做三件事——收数据、记长度、置待办位；真正的业务回调（连接建立 / 数据到达 / 发送完成 / 错误 / 轮询 / 归还）全部由 `AsyncServer` 的**一条扫描任务**（唯一唤醒入口 `ConnOwner::wake_handler`）在 `MyBackground` 后台线程统一执行。因此业务侧可以在回调里做解析、分配内存、继续 `Append`，而不会阻塞协议栈。
+**lwIP tcpip 线程与业务后台线程彻底解耦**。所有 lwIP 回调只做三件事——收数据、记长度、置待办位；真正的业务回调（连接建立 / 数据到达 / 发送完成 / 错误 / 轮询 / 归还）全部由 `AsyncServer` 的**一条扫描任务**（唯一唤醒入口 `ConnOwner::wake_handler`）在 `MyBackground` 后台线程统一执行。因此业务侧可以在回调里做解析、分配内存、继续 `Append`，而不会阻塞协议栈。
 
 ---
 
@@ -24,6 +24,7 @@
 | 兜底推进 | `PollHandler` 每 poll 周期检查一次：池里有货就 `Flush()`，池空就补一次 `OnDrain` |
 | 扫描式分发 | 事件只在连接上置位，一趟遍历把所有位摘走；任务数与事件数、连接数都无关 |
 | 字节流抽象 | `net::ITransport` 把「一条连接」压缩成 `Append/Flush/Close` + 三个回调，上层（HTTP / WS）不用 include 任何 `lwip/` 头 |
+| 客户端 | `AsyncClient`：`tcp_connect` 发起连接，成功后交出 `net::ITransport`。与服务端共用同一套事件泵 / 对象池 / 状态机 / 回收时序 |
 
 ---
 
@@ -33,12 +34,15 @@
 include/                  公开头（INCLUDE_DIRS）
 ├── AsyncConnection.h     连接对象：状态机、槽位、ConnOwner、发送/拉取接口
 ├── AsyncServer.h         服务端：Begin/End、扫描任务、唯一唤醒入口（登记表以指针持有）
+├── AsyncClient.h         客户端：Connect/Disconnect/End，成功后交出 net::ITransport
 ├── ITransport.h          字节流抽象（namespace net）：上层只要这个，不碰 lwIP
 └── ObjPool.h             通用对象池模板 + 池节点 PoolNode（被 my-asyncwebserver 的 RequestPool 复用）
 
 src/                      内部实现（PRIV_INCLUDE_DIRS）
 ├── AsyncConnection.cc    lwIP 回调、Init、关闭/归还、Append/Flush、pull 接口
 ├── AsyncServer.cc        accept、扫描任务、四个处理体、AcceptTask
+├── AsyncClient.cc        tcp_connect、连接回调、transport 交付、客户端扫描任务
+├── ConnPump.h / .cc      连接事件泵：服务端/客户端共用的「分派 + 扫描」唯一实现
 ├── ConnTransport.h / .cc  net::ConnTransport + net::WrapConnection（适配器，内部）
 ├── ConnPool.h / .cc      连接对象池（单例）：free / defer / doomed 三链 + 收缩定时器 + 清道夫任务
 ├── ConnRegistry.h / .cc  活连接登记表：段链 + live 位图（每个持有者一份）
@@ -46,36 +50,6 @@ src/                      内部实现（PRIV_INCLUDE_DIRS）
 ├── RxBuffer.h            接收缓冲：pbuf 链 + free 链（生产者 lwIP / 消费者后台）
 └── LwipWrapper.h / .cc   LwipApiCall（同步注入 tcpip）+ LwipRawClose（摘回调后关闭）
 ```
-
-> **公开头的自足性**：`ConnectionState`、`ConnSlot`、`ConnOwner`、`RxMode_t`、`WorkBit`、各类回调
-> 全部内联在 `AsyncConnection.h` 里，所以 `include/` 下的头**不引用 `src/` 下的任何文件**。
-> `AsyncServer.h` 只以前置声明 + 指针持有 `ConnRegistry`，把实现留在私有头里。
->
-> 方向是单向的：`src/` 下的头可以 include 公开头，反之不行。
->
-> **不向公开头泄漏 lwIP 内部结构**：`AsyncConnection.h` / `AsyncServer.h` 只 include
-> `lwip/err.h`（`err_t`、`ERR_OK`）与 `lwip/ip_addr.h`（`ip_addr_t` 是值成员），
-> `tcp_pcb` / `pbuf` 一律**前向声明**。真正摸 PCB 的三个成员函数
-> （`GetRemotePort` / `GetRemoteIp` / `SetNoDelay`）因此改为在 `.cc` 里实现，
-> 代价是它们不再是内联——但这三个都只在连接建立时调用一次，不在热路径上。
-> 公开头里不再出现 `lwip/tcp.h`，更不出现 `lwip/priv/tcpip_priv.h`（后者是 lwIP 内部私有头，
-> 本来就不该被组件接口引用）。
->
-> **适配器为什么是内部的**：`ConnTransport` 只是「`AsyncConnection` → `net::ITransport`」的
-> 一层薄翻译，上层要的是接口，不是这个类。所以对外只暴露工厂 `net::WrapConnection(conn)`，
-> 类本身留在 `src/`。这样即使以后换成别的适配实现（例如带缓冲的），上层也不用重编。
->
-> **这两个类为什么不用 Pimpl**：`HttpServer` 那种 Pimpl 换来的是「头文件里只留一行
-> `unique_ptr<Impl>`」，适合对象数量少、`Impl` 里塞着重依赖（mbedTLS 上下文、handler 容器）的场合。
-> `AsyncConnection` 恰恰相反，它是**池化对象**——`ConnPool` 存在的意义就是避免频繁 new/delete，
-> Pimpl 会让每次池分配多一次 `new Impl`，把池的收益吃掉一半，还让 `Work()` / `Pend()` /
-> `TakeWork()` 这些扫描热路径多一层间接寻址。
->
-> 更关键的是：Pimpl 只能隐藏**私有成员的布局**，隐藏不了**公开签名里的外部类型**
-> （`ErrorCb(void*, err_t)`、`AsyncServer(ip_addr_t)`）。而这里要达成的目标——公开头不泄漏 lwIP
-> 的 PCB 定义——用「前向声明 `tcp_pcb` / `pbuf` + 三个摸 PCB 的成员函数 out-of-line」就够了，
-> 成本比 Pimpl 低一个量级。另外 `AsyncConnection` 与 `ConnPool` / `ConnRegistry` / `SendPool`
-> 是 `friend` 互访关系，Pimpl 会让这层访问全部断掉，得在 `Impl` 上重开一堆访问器。
 
 外部依赖：
 
@@ -89,10 +63,10 @@ src/                      内部实现（PRIV_INCLUDE_DIRS）
 
 ## 组件模型
 
-```
+```text
             ┌──────────────────────── lwIP tcpip 线程 ────────────────────────┐
   网络 ───► │  tcp_recv / tcp_sent / tcp_err / tcp_poll / tcp_accept           │
-            │      │  只做三件事：                                            │
+            │      │  只做三件事：                                              │
             │      │   1) 数据挂进 RxBufferLink（加锁 O(1)）                    │
             │      │   2) 结算 tcp_recved + pbuf_free                          │
             │      │   3) Pend(bits)：置位 + 叫醒扫描（已在跑就只置位）          │
@@ -102,9 +76,9 @@ src/                      内部实现（PRIV_INCLUDE_DIRS）
                    │  MyBackground 队列
                    ▼
             ┌──────────────────── MyBackground 后台线程 ──────────────────────┐
-            │  Tcp<port>（扫描） / TcpAccept（建连一次） / DrainTcpPool（析构）  │
-            │      │  每轮：ForEachLive → Work() & kScanMask 快筛               │
-            │      │        → IncPending → TakeWork 逐位处理 → Finish           │
+            │  Tcp<port>（扫描） / TcpAccept（建连一次） / DrainTcpPool（析构） │
+            │      │  每轮：ForEachLive → Work() & kScanMask 快筛              │
+            │      │        → IncPending → TakeWork 逐位处理 → Finish          │
             │      ├─► on_accept_ / on_data_ / on_error_ / on_poll_           │
             │      ├─► on_drain_ / on_release_ / on_rx_wake_                  │
             │      └─► SendPool::Ack / Clear、TryClose / TryRelease           │
@@ -156,7 +130,7 @@ class ITransport {
     void ClosedCallback(ClosedFn cb, void* ctx);  // 底层已回收，此后不得再用
 
     bool     IsTls() const;
-    uint32_t PeerIp() const;      // 网络字节序
+    uint32_t PeerIp() const;     			 	// 网络字节序IP
     uint16_t PeerPort() const;
 };
 }
@@ -510,6 +484,103 @@ extern "C" void app_main(void)
 
 ---
 
+## 客户端（`AsyncClient`）
+
+```cpp
+#include "AsyncClient.h"
+#include "esp_log.h"
+#include <cstring>
+
+// 连接就绪：跑在后台线程，与 AsyncServer 的 OnAccept 同一条线程
+static void OnReady(void* arg, net::ITransport* t)
+{
+    // 连接被回收时通知：此刻适配器已经没用，可以 delete
+    t->ClosedCallback([](void* ctx) {
+        delete static_cast<net::ITransport*>(ctx);
+    }, t);
+
+    const char* req = "GET / HTTP/1.1\r\nHost: 192.168.4.1\r\nConnection: close\r\n\r\n";
+    if (!t->Append(req, std::strlen(req), net::kWriteCopy)) {
+        ESP_LOGW("app", "append failed");
+    }
+    t->Flush();
+}
+
+// 建立阶段失败：此时还没有 transport
+static void OnFail(void* arg, err_t err)
+{
+    ESP_LOGW("app", "connect failed: %d", (int)err);
+}
+
+extern "C" void app_main(void)
+{
+    static AsyncClient client;                // 静态或堆：地址会被连接长期引用
+    client.OnReady(OnReady);                  // 必须在 Connect 之前设置
+    client.OnFail(OnFail);
+    client.SetNoDelay(true);
+    client.Connect("192.168.4.1", 8080);      // 不阻塞；结果走 OnReady / OnFail
+}
+```
+
+要点：
+
+- **成功只给 `net::ITransport*`，不给 `AsyncConnection*`。** 这是刻意的：上层拿不到 pcb，
+  也就没法绕过这层约定；明文与 TLS 的区别只体现在"谁包装、什么时候交付"。
+- **`transport` 的生命周期以 `ClosedCallback` 为界。** 适配器析构**只摘回调、不关连接**，
+  所以顺序必须是 `Close()` → 等 `ClosedCallback` → `delete`。
+- **一条连接一个 `AsyncClient`。** 交出 transport 之后本对象就不再持有它，只保留登记表；
+  要连第二条就再建一个 —— 连接名（`Cli<序号>`）与扫描任务天然分开，`Clear` 不会互相误伤。
+- **`Connect()` 返回 `false` 表示连"发起"都没成功**（无路由 / 内存不足 / 已有连接在建立中），
+  这时不会触发任何回调。SYN 发出去之后的失败（RST、重传超时）才走 `OnFail`。
+- **`~AsyncClient()` 会 `End()`**：关掉名下所有连接并等它们归还。正常返回时所有
+  `ClosedCallback` 都已跑完，此时 `delete transport` 是安全的。顺序上要**先处理 transport，
+  再销毁 `AsyncClient`**。
+
+把 `transport` 直接交给 `aw2::HttpClient` / `aw2::WsClient` 就是完整的 HTTP / WebSocket 客户端
+—— 那两层只认 `Append/Flush/Close`，不需要知道这条连接是明文还是 TLS。
+
+### TLS 客户端：通过"第二阶段"接进来
+
+TCP 建链成功不等于连接可用。TLS 还要再握一次手，而握手是异步推进的 —— 如果这时就把
+一条"还要握手"的 `ITransport` 交出去，上层拿到的 `OnReady` 就是假的。所以这里把
+"建链 → 可用"之间留成一段可插拔的**第二阶段**（`net::StageFn` / `net::StageSink`）：
+
+```cpp
+#include "my_tls.h"          // 见 my-tls：TlsClientStage 就是这一段的实现
+
+static AsyncClient  client;
+static TlsClientStage stage;   // 与 client 同寿命；一次服务一条连接
+
+extern "C" void app_main(void)
+{
+    TlsClientConfig cfg;
+    cfg.hostname = "example.com";   // SNI + 证书名校验；默认用 IDF 内置证书包做 CA
+    TlsClient::GetInstance().Begin(cfg);
+
+    client.SetStage(&TlsClientStage::Run, &stage);   // 关键一行
+    client.OnReady(OnReady);        // 此刻拿到的 transport 已经能收发明文
+    client.OnFail(OnFail);          // 证书不对 / 握手超时 / 握手中途被关
+    client.Connect("93.184.216.34", 443);
+}
+```
+
+`OnReady` 拿到的就是普通 `net::ITransport*`（`IsTls()` 为 true），`aw2::HttpClient`
+一行都不用改。要点：
+
+- **`SetStage` 与 `SetTransportFn` 互斥**：设了 stage 就不再走 `TransportFn`。
+- **失败只有 `OnFail` 一条出口**，不会先给一条假的 Ready 再补一个关闭。具体原因看日志
+  与 `TlsClient::LastError()`；`err` 是 `ERR_ABRT`（TLS 层拒了）、`ERR_TIMEOUT`（握手超时）
+  或 `ERR_CLSD`（握手期间连接没了）。
+- **一个 `TlsClientStage` 同时只服务一条连接**（与 `AsyncClient` 的"一次一条"对齐）。
+  上一轮还没收尾时 `Run` 会拒新连接并报 `ERR_USE`。
+- **握手超时默认 15s**，打在连接的 `tcp_poll` 上（粒度 `CONFIG_ASYNC_POLL_TIME`），
+  不另起定时器。`TlsClientStage::SetHandshakeTimeout(0)` 可以关掉。
+
+这也是服务端 `if (!tls_enabled_) Attach(明文) else Attach(TLS)` 那个分叉的客户端版本：
+**分叉只发生在创建侧，上层一条 `if` 都不用加。**
+
+---
+
 ## API 参考
 
 ### `AsyncServer`
@@ -522,6 +593,22 @@ extern "C" void app_main(void)
 | `OnAccept(ConnectCb, void* arg)` | 任意 | 新连接回调；`arg` 必填（可传 `nullptr`） |
 | `SetNoDelay(bool)` | 任意 | 新连接的默认 Nagle 策略，在 `Init` 之后应用 |
 | `~AsyncServer()` | 任意 | `End()` + `delete registry_` |
+
+### `AsyncClient`
+
+| 接口 | 线程 | 说明 |
+| --- | :-: | --- |
+| `AsyncClient()` | 任意 | 构造时不建 pcb，第一次 `Connect()` 才分配 |
+| `OnReady(ClientReadyCb, void* arg)` | 任意 | **必须在 `Connect` 之前设置**；成功后交出 `net::ITransport*`（回调里负责 delete） |
+| `OnFail(ClientFailCb, void* arg)` | 任意 | 建立阶段失败（RST / 重传超时 / 包装失败）；可选 |
+| `SetTransportFn(TransportFn, void* arg)` | 任意 | transport 包装方式，默认 `net::WrapConnection`；仅在未设 `SetStage` 时生效 |
+| `SetStage(net::StageFn, void* arg)` | 任意 | 第二阶段（TLS 握手）：建链后不立即交付，由 stage 调 `ready` / `failed` |
+| `SetNoDelay(bool)` | 任意 | 连接建立后立即应用；需在 `Connect` 之前调用 |
+| `Connect(ip_addr_t, port)` / `Connect(const char* ip, port)` | 任意 | 发起连接，不阻塞。`false` = 发起失败（**不触发回调**） |
+| `Disconnect()` | 任意 | 取消尚未建立的连接；已交付的由调用方通过 transport 关闭 |
+| `IsConnecting()` | 任意 | SYN 已发、还没 `OnReady` / `OnFail` |
+| `End()` | 非 tcpip | 关掉名下所有连接并等归还；正常返回时 `ClosedCallback` 已全部跑完 |
+| `~AsyncClient()` | 任意 | `End()` + `delete registry_` |
 
 ### `AsyncConnection`
 
@@ -651,7 +738,8 @@ using CompeleteCb = void (*)(void* ctx, size_t sent);              // 单个 Chu
 
 ## 已知限制与注意事项
 
-- **只做服务端**：客户端路径（`AsyncClient`、`LwipConnect`、`LwipDnsResolve`）已移除，`Init(pcb, registry, owner)` 与 `OnConnect` 注册入口均不对外。要扩客户端，需要自己实现 `ConnOwner` + 各自的 `ConnRegistry` + 一条扫描任务 —— 连接侧只认 `ConnOwner`，无需改本组件。
+- **客户端已补（1.6.0 起 TCP，1.7.0 起可接 TLS）**：`AsyncClient` 负责 `tcp_connect` 与生命周期，成功后交出 `net::ITransport`；TLS 通过 `SetStage`（`net::StageFn`）挂在建链与交付之间，实现方在 my-tls（`TlsClientStage`）。**没做**的是域名解析：`Connect()` 只接受 `ip_addr_t` 或点分十进制字符串，要按域名连得自己在 `my-asyncdns` 解析完再把地址喂进来。
+- **客户端只有一条连接**：`ConnRegistry` 支持多条，但 `AsyncClient` 一次只维护一条（`Connect` 期间再调会被拒）。
 - **扫描是全表遍历**：`ForEachLive` 走完本表所有段。`CONFIG_LWIP_MAX_ACTIVE_TCP = 16` 时这是上确界；连接数上千时单轮耗时线性增长，届时应改成"只遍历本轮有位的连接"。
 - **扫描任务名已按端口隔离**（1.5.0 起）：`End()` 用 `bg.Clear("Tcp<port>")` 只清自己的扫描节点，多服务并存时互不干扰。早期版本用的是固定名 `"TcpWorker"`，停 A 会顺带清掉 B 排队中的那一棒。
 - **`End()` 第 2 步的等待是"节点析构"而不是"标记交还"**：节点要析构时 `DropTcpScan` 才减 `scan_nodes_`；只看 `scan_running_` 会在任务收尾的"先撒手、再复查抢回"窗口里提前放行，随后 `registry_` 被释放就是 UAF。`MyBackground::Clear` 现在会把 `cancelled` 打在正在执行的那一棒上，所以这个等待只覆盖"当前这一棒跑完"（≤1 趟），不再需要循环补清；超时（500ms）只剩"后台线程被别的任务长期占满"这一种成因，超时会打 `ESP_LOGW`。

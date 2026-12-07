@@ -1,8 +1,10 @@
 idf_component_register(
     SRCS
+        "src/AsyncClient.cc"
         "src/AsyncConnection.cc"
         "src/AsyncServer.cc"
         "src/ConnPool.cc"
+        "src/ConnPump.cc"
         "src/ConnRegistry.cc"
         "src/ConnTransport.cc"
         "src/LwipWrapper.cc"

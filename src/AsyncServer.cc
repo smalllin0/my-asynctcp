@@ -1,4 +1,5 @@
 #include "AsyncServer.h"
+#include "ConnPump.h"
 #include "ConnRegistry.h"
 #include "SendPool.h"
 #include "ConnPool.h"
@@ -221,172 +222,50 @@ bool AsyncServer::WakeTcpHandler()
     return true;
 }
 
-/// @brief 连接的收尾处理代码
-/// @note DecPending → TryClose → TryRelease
-void AsyncServer::Finish(AsyncConnection* conn)
-{
-    conn->DecPending();
-    conn->TryClose();
-    conn->TryRelease();
-}
-
 /// @brief 扫描任务：一趟遍历，把每条连接欠的活一次性做完
 /// @return true = 本趟之后还有活，重排本节点；false = 完成，节点析构
 /// @note 整趟都持有 scan_running_，所以同一时刻只有一个扫描节点。重排期间
 ///       新置的位由下一次遍历消化，不会被另排一棒抢着消费（那也是重复扫描）。
+/// @note 分派顺序（建立 → 收 → 发 → 轮询 → 终结）只有 ConnPump 一处定义，
+///       服务端与客户端共用，避免两边位序分叉。
 bool AsyncServer::TcpScanTask(void* arg)
 {
     auto* server = static_cast<AsyncServer*>(arg);
     if (!server) return false;
-
-    // 一但停止，不再扫描
-    if (server->stopping_.load(std::memory_order_acquire)) return false;
-
-    bool more = false;
-    server->registry_->ForEachLive([server, &more](AsyncConnection* conn) {
-        // 1.1 当前连接没有任务要处理
-        if (!(conn->Work() & kScanMask)) return;
-
-        conn->IncPending();     // 进场：本轮内这条连接不会被回收
-
-        // 1.2 建立任务处理（错误、关闭、连接建立）
-        const uint32_t connected = conn->TakeWork(kWorkConnected) & kWorkConnected;
-        if (connected) server->ErrorHandler(conn, connected);
-
-        // 2.2 接收任务处理
-        if (conn->TakeWork(kWorkRecv) & kWorkRecv) server->RecvHandler(conn);
-
-        // 2.3 发：摊 ACK、续发，池空则通知 on_drain
-        if (conn->TakeWork(kWorkSent) & kWorkSent) server->SentHandler(conn);
-
-        // 2.4 先摘出终结位，处理放到最后 —— 轮询要靠它判断还该不该跑
-        const uint32_t fatal = conn->TakeWork(kWorkError | kWorkClose) & (kWorkError | kWorkClose);
-
-        // 2.5 轮询：接收超时、兜底重驱动、业务 on_poll
-        const bool polled = (conn->TakeWork(kWorkPoll) & kWorkPoll) != 0;
-        if (polled && !fatal) server->PollHandler(conn);
-
-        // 2.6 错 / 关：终结性事件
-        if (fatal) server->ErrorHandler(conn, fatal);
-
-        // 3. 前面的任务是否再次被发起
-        if (conn->Work() & kScanMask) more = true;
-
-        Finish(conn);  
-    });
-
-    // 遍历途中被停服：不重排，交给析构（DropTcpScan）交还标记
-    if (server->stopping_.load(std::memory_order_acquire)) {
-        return false;
-    }
-
-    // 遍历期间又攒出了活：直接重排，标记不撒手
-    if (more) return true;
-
-    // 没有残留：先交还标记，再复查一次并抢回 —— 兜住"遍历走过某条连接之后
-    // 才置上的位"。抢不回来说明别人已经排了新的一棒，交给它。
-    server->scan_running_.store(false, std::memory_order_release);
-    if (server->AnyPendingWork() &&
-        !server->scan_running_.exchange(true, std::memory_order_acq_rel)) {
-        return true;
-    }
-    return false;
+    return ConnPump::ScanPass(server->registry_, &server->stopping_, &server->scan_running_);
 }
 
 /// @brief 是否还有事件没有处理
 bool AsyncServer::AnyPendingWork() const
 {
-    bool has = false;
-    registry_->ForEachLive([&has](AsyncConnection* conn) {
-        if (!has && (conn->Work() & kScanMask)) has = true;
-    });
-    return has;
+    return ConnPump::AnyPending(registry_);
 }
 
 /// @brief 接收：交付数据，或对 kPull 持有者响门铃
+/// @note 实现已挪到 ConnPump，与客户端共用；这里只保留调用点，
+///       免得四个分派函数在两个宿主里各长一份。
 void AsyncServer::RecvHandler(AsyncConnection* conn)
 {
-    // 拉取模式：仅唤醒业务层
-    if (conn->rx_mode_.load(std::memory_order_acquire) == RxMode_t::kPull) {
-        if (conn->buffer_link_->Size() > 0 && conn->on_rx_wake_) {
-            conn->on_rx_wake_(conn->on_rx_wake_arg_);
-        }
-        return;
-    }
-
-    // 推送模式：整条 pbuf 链逐块交付业务层
-    struct pbuf* buffer = nullptr;
-    size_t       total  = 0;
-    if (conn->on_data_ && conn->buffer_link_->GetPbuf(buffer, total)) {
-        for (auto* cur = buffer; cur; cur = cur->next) {
-            conn->on_data_(conn->on_data_arg_, cur->payload, cur->len);
-        }
-        conn->ack_rx_bytes_.fetch_add(total, std::memory_order_acq_rel);
-        conn->buffer_link_->PushBackToFree(buffer);
-    }
+    ConnPump::Recv(conn);
 }
 
 /// @brief 发送确认：把累计 ACK 摊到发送块上，池空则通知业务层续发
 void AsyncServer::SentHandler(AsyncConnection* conn)
 {
-    // 位表示"有确认发生"，字节数在连接上累计。
-    const size_t acked = conn->ack_tx_bytes_.exchange(0, std::memory_order_acq_rel);
-    if (!acked) return;
-
-    SendPool::GetInstance().Ack(conn, acked);
-
-    if (!SendPool::GetInstance().HasChunk(conn)) {
-        // 池空 —— 通知业务层这批已 ACK
-        if (conn->on_drain_) conn->on_drain_(conn->on_drain_arg_);
-    } else {
-        conn->Flush();
-    }
+    ConnPump::Sent(conn);
 }
 
 /// @brief 轮询：接收超时 + 兜底重驱动 + 业务 on_poll
 void AsyncServer::PollHandler(AsyncConnection* conn)
 {
-    const uint32_t now = SystemInfo::GetMsSinceStart();
-
-    if (conn->rx_timeout_second_ &&
-        SystemInfo::Timeout(conn->last_rx_ms_, now,
-                            conn->rx_timeout_second_ * 1000)) {
-        conn->Close();
-        ESP_LOGD(TAG, "接收超时，连接关闭。");
-    }
-
-    // 兜底推进
-    if (conn->state_.load(std::memory_order_acquire) == ConnectionState::k_Established) {
-        if (SendPool::GetInstance().HasChunk(conn)) {
-            conn->Flush();
-        } else if (conn->on_drain_) {
-            conn->on_drain_(conn->on_drain_arg_);
-        }
-    }
-
-    if (conn->on_poll_) {
-        conn->on_poll_(conn->on_poll_arg_);
-    }
+    ConnPump::Poll(conn);
 }
 
 /// @brief 错误 / 关闭 / 连接建立的处理体
-/// @note kWorkClose 没有正文：收尾的 Finish 中 TryClose 就是它的全部。
+/// @note kWorkClose 没有正文：收尾的 TryClose 就是它的全部。
 void AsyncServer::ErrorHandler(AsyncConnection* conn, uint32_t work)
 {
-    if (work & kWorkConnected) {
-        conn->last_rx_ms_ = SystemInfo::GetMsSinceStart();
-        conn->TransitionTo(ConnectionState::k_Established);
-        if (conn->on_connect_) conn->on_connect_(conn->on_connect_arg_, conn);
-    }
-
-    if (!(work & kWorkError)) return;
-
-    // SendPool 必须在后台清：Clear 会在锁外逐块触发业务完成回调
-    SendPool::GetInstance().Clear(conn);
-
-    if (conn->on_error_) {
-        conn->on_error_(conn->on_error_arg_, conn->err_code_.load(std::memory_order_acquire));
-    }
+    ConnPump::Error(conn, work);
 }
 
 /// @brief 扫描节点被销毁：最后一个节点消失时交还"已有一棒"的标记

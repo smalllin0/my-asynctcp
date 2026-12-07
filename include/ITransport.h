@@ -5,6 +5,8 @@
 #include <cstddef>
 #include <cstdint>
 
+#include "lwip/err.h"      // StageSink 上报失败要用 err_t
+
 class AsyncConnection;
 
 
@@ -74,6 +76,54 @@ namespace net {
 
     /// @brief 从明文连接中获取以一条字节流抽象
     ITransport* WrapConnection(AsyncConnection* conn);
+
+    // ------------------------------------------------------------
+    // 第二阶段交付（配合 AsyncClient::SetStage）
+    // ------------------------------------------------------------
+    // 为什么需要它：TCP 建链成功 != 连接可用。TLS 客户端还要再握一次手，
+    // 而握手是异步的（由后台线程按收包推进）。这时候若立刻交出一条"还要
+    // 握手"的 ITransport，上层拿到的 OnReady 就是假的 —— 它写出去的第一块
+    // 数据只能先压在记录层的明文队列里，而握手失败（证书不对、超时）又要
+    // 等很久才以 ClosedCallback 的形式冒出来，上层分不清"连上了但被关"
+    // 和"根本没连上"。
+    //
+    // 所以把"TCP 建链"到"字节流可用"之间留成一段可插拔的第二阶段：
+    // AsyncClient 建链成功后不自己交付，而是把 conn 连同下面这三个口交给
+    // StageFn，由它决定什么时候 ready、什么时候 failed。
+    // ------------------------------------------------------------
+
+    /// @brief 第二阶段的三个交付口，由 AsyncClient 填好后传进 StageFn
+    struct StageSink {
+        /// @brief AsyncClient 自己，回调时原样传回
+        void* ctx{nullptr};
+
+        /// @brief 还希望交付吗？
+        /// @note **这一问会原子地取走交付权**（等价于 CAS 一次"建立中"），
+        ///       因此同一时刻只有一条路径能拿到 true —— End()/Disconnect()
+        ///       抢先之后就必然拿到 false。
+        /// @note 拿到 false 时：不要再调 ready，自己把这条连接收掉
+        ///       （TlsConnection 之类按自己的 auto_release 回收即可）。
+        bool (*wanted)(void* ctx){nullptr};
+
+        /// @brief 交付：交出字节流
+        /// @pre 刚刚 wanted() 返回过 true（交付权在调用方手上）
+        /// @note 交付之后连接的生命周期完全按 ITransport 约定走：
+        ///       底层连接会替自己把 ClosedCallback 送到，别再碰 conn。
+        void (*ready)(void* ctx, ITransport* t){nullptr};
+
+        /// @brief 第二阶段失败
+        /// @note 只会生效一次（已被 End/Disconnect 撤掉的话直接忽略）。
+        ///       连接由 AsyncClient 收尾，实现方不要自己去 close。
+        void (*failed)(void* ctx, err_t err){nullptr};
+    };
+
+    /// @brief 第二阶段的入口
+    /// @param ctx   AsyncClient::SetStage 时传进来的上下文
+    /// @param conn  已经建链的裸连接（后台线程）
+    /// @param sink  交付口
+    /// @note 整段都在 my-asynctcp 的后台线程上跑，不需要另起任务；
+    ///       耗时（比如等握手）应当让出而不是死等 —— 这个线程是所有连接共用的。
+    using StageFn = void (*)(void* ctx, AsyncConnection* conn, const StageSink& sink);
 
 }  // namespace net
 

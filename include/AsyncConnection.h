@@ -1,7 +1,7 @@
 #ifndef MY_ASYNC_CONNECTION_H_
 #define MY_ASYNC_CONNECTION_H_
 
-#include "lwip/err.h"    // err_t / ERR_OK，轻量，不含 PCB 定义
+#include "lwip/err.h"   
 #include "my_background.h"
 #include <atomic>
 #include <cstddef>
@@ -9,8 +9,10 @@
 
 class AsyncServer;
 class AsyncConnection;
+class AsyncClient;
 class ConnRegistry;
 class SendPool;
+struct ConnPump;
 struct RxBufferLink;
 struct ConnSeg;
 struct Chunk;
@@ -152,6 +154,8 @@ public:
 
 private:
     friend class AsyncServer;
+    friend class AsyncClient;      // 客户端持有者：Init + 挂 on_connect_/on_error_
+    friend struct ConnPump;        // 服务端 / 客户端共用的事件分派与扫描
     friend class ConnPool;
     friend class ConnRegistry;
     friend class SendPool;      

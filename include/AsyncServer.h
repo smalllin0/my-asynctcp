@@ -1,7 +1,7 @@
 #ifndef ASYNCSERVER_H_
 #define ASYNCSERVER_H_
 
-#include "lwip/ip_addr.h"   // ip_addr_t 是值成员，需要完整定义
+#include "lwip/ip_addr.h"   
 #include "my_background.h"
 #include "AsyncConnection.h"
 
@@ -31,10 +31,6 @@ public:
 private:
     friend class AsyncConnection;
 
-    /// @brief 扫描任务负责的事件位
-    static constexpr uint32_t kScanMask =
-        kWorkRecv | kWorkSent | kWorkPoll | kWorkError | kWorkClose | kWorkConnected;
-
     static err_t AcceptCb(void* ctx, tcp_pcb* pcb, err_t err);
 
 
@@ -43,7 +39,6 @@ private:
 
     static bool TcpScanTask(void* arg);
     static void DropTcpScan(void* arg);
-    static void Finish(AsyncConnection* conn);
     /// @brief 是否还有连接欠着扫描位（遍历走过它之后才置上的那种）
     bool AnyPendingWork() const;
 
