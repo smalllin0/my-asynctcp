@@ -1,11 +1,7 @@
-// =============================================================
-// 文件：AsyncConnection.cc
-// 说明：AsyncConnection 类实现
-// =============================================================
-
 #include "AsyncConnection.h"
 #include "ConnPool.h"
 #include "AsyncServer.h"
+#include "ITransport.h"
 #include "my_sysInfo.h"
 #include "esp_log.h"
 #include "LwipWrapper.h"
@@ -14,6 +10,10 @@
 #include "lwip/tcp.h"
 
 #define TAG "AsyncConnection"
+
+// Append 的 flags 会原样透传给 tcp_write（见 Flush）
+static_assert(net::kWriteCopy == TCP_WRITE_FLAG_COPY, "kWriteCopy 必须等于 TCP_WRITE_FLAG_COPY");
+static_assert(net::kWriteMore == TCP_WRITE_FLAG_MORE, "kWriteMore 必须等于 TCP_WRITE_FLAG_MORE");
 
 #define CONFIG_ASYNC_POLL_TIME  1
 
@@ -433,7 +433,13 @@ bool AsyncConnection::Append(const void* data, size_t len, uint8_t apiflags,
     auto ok = SendPool::GetInstance().Append(this, data, len, apiflags, cb, ctx);
     if (!ok) return false;
 
-    if (apiflags & TCP_WRITE_FLAG_COPY) {
+    // 自动 Flush 的判据是 copy 并且 非 more（契约见 net::AppendFlag）：
+    //   - 纯 copy：调用方把"就这一份"交出来了，返回后可能立刻复用/析构源缓冲，
+    //     底层既然已经拷了一份，就顺手推出去，省掉调用方一次显式 Flush；
+    //   - 带 more：分片发送（WebSocket 帧、多段响应体）正在攒批，more 的含义
+    //     就是"后面还有、先别推"。这里若照着 copy 位去 Flush，每片都会切一次
+    //     tcpip 线程 + tcp_output，攒批等于白做 —— more 的优先级更高。
+    if ((apiflags & TCP_WRITE_FLAG_COPY) && !(apiflags & TCP_WRITE_FLAG_MORE)) {
         Flush();
     }
     return true;
@@ -473,8 +479,21 @@ size_t AsyncConnection::Flush()
             size_t chunk_left = chunk.len - chunk.sent;
             auto* src = static_cast<const uint8_t*>(chunk.data) + chunk.sent;
             auto will_send = static_cast<uint16_t>(std::min<size_t>(room, chunk_left));
-            uint8_t flags = chunk.flag;
-            if (will_send < chunk_left) flags |= TCP_WRITE_FLAG_MORE;
+
+            // MORE 在这里按**队列实际状态**重算，而不是照抄 chunk.flag：
+            //   chunk.flag 里的 MORE 是调用方在 Append 那一刻打的，它只知道
+            //   "我这条消息后面还有"，不知道 Flush 时队列里究竟还剩多少。
+            //   照抄的后果是最后一片也带 MORE —— lwIP 据此不给这段设 PSH，
+            //   对端要等下一次数据到才交付（攒批的最后一帧尤其明显）。
+            //   判据：本片没写完，或后面还有未发完的片 → MORE。
+            bool more_needed = (will_send < chunk_left);
+            if (!more_needed) {
+                for (Chunk* nx = chunk.next_; nx; nx = nx->next_) {
+                    if (nx->sent < nx->len) { more_needed = true; break; }
+                }
+            }
+            uint8_t flags = static_cast<uint8_t>(chunk.flag & ~TCP_WRITE_FLAG_MORE);
+            if (more_needed) flags |= TCP_WRITE_FLAG_MORE;
 
             auto err = tcp_write(pcb, src, will_send, flags);
             // room 是本地快照，不知道 lwip 的 TCP_SND_QUEUELEN 约束，

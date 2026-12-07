@@ -166,7 +166,7 @@ net::ITransport* t = net::WrapConnection(conn);   // 明文 TCP
 `ConnPool` 是友元，连接头文件不暴露池的实现。
 
 - **回调注册**：`OnData / OnError / OnPoll / OnRelease / OnDrain / OnRxWake`，全部是「函数指针 + `void*` 上下文」，零 `std::function` 开销。`OnConnect` 的注册入口目前被注释（无客户端路径）。
-- **发送**：`Append()` 只入 `SendPool`；带 `TCP_WRITE_FLAG_COPY` 时顺带 `Flush()` 一次。
+- **发送**：`Append()` 只入 `SendPool`；带 `TCP_WRITE_FLAG_COPY` **且不带 `MORE`** 时顺带 `Flush()` 一次。两个位同时给出时 `MORE` 优先——它的意思就是"后面还有，先攒着"，此时每片都推会把攒批废掉（`WebSocket::Pump` / `HttpResponse::Write(more=true)` 靠这条把整批塞完再统一 `tcp_output`）。
 - **关闭**：`Close()` = 切状态 + `Flush()` + 试关；真正的 `tcp_close` 在 `TryClose()` 三条件齐备时执行。
 - **诊断**：`GetRemotePort()` / `GetRemoteIp()` 两个只读接口（后者返回网络字节序）。
 
@@ -614,7 +614,7 @@ extern "C" void app_main(void)
 
 | 接口 | 线程 | 说明 |
 | --- | :-: | --- |
-| `Append(data, len, apiflags, cb, ctx)` | 非 tcpip | 入发送池；带 `COPY` 时立即 `Flush()`；状态不允许或池满返回 `false` |
+| `Append(data, len, apiflags, cb, ctx)` | 非 tcpip | 入发送池；带 `COPY` 且不带 `MORE` 时立即 `Flush()`；状态不允许或池满返回 `false` |
 | `Flush()` | 非 tcpip | 把本连接在池中的待发数据写进 lwIP 并 `tcp_output`，返回本次写入字节数 |
 | `Close()` | 非 tcpip | 发起关闭：切半关闭态 → `Flush()` → `TryClose()`；重复调用幂等 |
 | `SetNoDelay(bool)` | 任意 | 开关 Nagle（`pcb_` 为空时静默返回） |

@@ -156,7 +156,7 @@ void AsyncClient::Disconnect()
 // lwIP 回调（tcpip 线程）
 // ============================================================
 
-/// @brief 连接建立：只置位，业务留给后台线程
+/// @brief lwIP 连接建立回调（tcpip 线程）
 err_t AsyncClient::ConnectedCb(void* ctx, tcp_pcb* /*pcb*/, err_t err)
 {
     auto* conn = static_cast<AsyncConnection*>(ctx);
@@ -177,13 +177,7 @@ err_t AsyncClient::ConnectedCb(void* ctx, tcp_pcb* /*pcb*/, err_t err)
     return ERR_OK;
 }
 
-
-// ============================================================
-// 后台线程：交付 / 失败
-// ============================================================
-
-/// @brief 连接就绪：把 conn 包成 transport 交给业务
-/// @note 跑在 MyBackground 上，与 StatusServer 的 OnAccept 同一条线程
+/// @brief 连接就绪（后台线程）：在这里把 conn 包成 transport 交出去
 void AsyncClient::OnConnected(void* arg, AsyncConnection* conn)
 {
     auto* self = static_cast<AsyncClient*>(arg);
@@ -269,8 +263,8 @@ void AsyncClient::StageReady(void* ctx, net::ITransport* t)
     if (self->on_ready_) self->on_ready_(self->on_ready_ctx_, t);
 }
 
-/// @brief 第二阶段失败：收掉半成品连接并上报
-void AsyncClient::StageFailed(void* ctx, err_t err)
+/// @brief 第二阶段失败：回收半成品连接并上报
+void AsyncClient::StageFailed(void* ctx, int err)
 {
     auto* self = static_cast<AsyncClient*>(ctx);
     if (!self) return;
@@ -288,7 +282,7 @@ void AsyncClient::StageFailed(void* ctx, err_t err)
 }
 
 
-/// @brief 连接错误（含建立期被 RST / 重传超时）
+/// @brief 连接错误回调（后台线程）
 void AsyncClient::OnConnError(void* arg, err_t err)
 {
     auto* self = static_cast<AsyncClient*>(arg);
@@ -321,11 +315,11 @@ bool AsyncClient::TakePending()
 /// @brief 统一的上报口：复位状态 + 通知
 /// @note 调用方必须已经 TakePending() 成功过（或者本来就是这条路径的所有者），
 ///       这里不再做闸门 —— 否则 OnConnected 里已经取过权的失败路径会被吞掉。
-void AsyncClient::NotifyFail(err_t err)
+void AsyncClient::NotifyFail(int err)
 {
     connecting_.store(false, std::memory_order_release);
     conn_.store(nullptr, std::memory_order_release);
-    if (on_fail_) on_fail_(on_fail_ctx_, err);
+    if (on_fail_) on_fail_(on_fail_ctx_, static_cast<err_t>(err));
 }
 
 /// @brief 把连接包成字节流
@@ -400,14 +394,21 @@ void AsyncClient::End()
     auto& bg = MyBackground::GetInstance();
     bg.Clear(worker_name_);
     if (!bg.OnBackgroundThread()) {
-        int wait_ms = 0;
+        // @fix 原来写的是 pdMS_TO_TICKS(1)：CONFIG_FREERTOS_HZ=100 时它等于 0，
+        //      vTaskDelay(0) 只 yield 不睡，500 次空转在微秒级烧完 —— 扫描任务
+        //      根本来不及把节点析构掉，于是每次 End() 都误报"等待扫描收尾超时"，
+        //      带着一个还没收尾的扫描任务去 Release registry，属于真 UAF 窗口。
+        //      改成按 tick 计：1 tick 一睡，上限仍是 500 ms 的原始意图。
+        const TickType_t kMaxWaitTicks = pdMS_TO_TICKS(500);
+        TickType_t waited = 0;
         while (scan_nodes_.load(std::memory_order_acquire) != 0) {
-            if (++wait_ms > 500) {
+            if (waited >= kMaxWaitTicks) {
                 ESP_LOGW(TAG, "%s 等待扫描收尾超时，仍有 %u 未析构",
                          worker_name_, static_cast<unsigned>(scan_nodes_.load()));
                 break;
             }
-            vTaskDelay(pdMS_TO_TICKS(1));
+            vTaskDelay(1);
+            ++waited;
         }
     }
     scan_running_.store(false, std::memory_order_release);

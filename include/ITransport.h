@@ -5,8 +5,6 @@
 #include <cstddef>
 #include <cstdint>
 
-#include "lwip/err.h"      // StageSink 上报失败要用 err_t
-
 class AsyncConnection;
 
 
@@ -15,9 +13,18 @@ class AsyncConnection;
 namespace net {
 
     /// @brief 数据追加标志
+    /// @note **取值与 lwIP 的 TCP_WRITE_FLAG_* 一致**，可以原样透传给 tcp_write。
+    ///       这两个位是同一条契约的两半，决定"要不要当场推"：
+    ///         - 只有 kWriteCopy        → 底层拷一份后**立刻 Flush**（自动推）。
+    ///           语义是"我就这一份，交给你了，推吧"；调用方返回后可以立刻复用/析构
+    ///           源缓冲，不必再自己 Flush。
+    ///         - 带 kWriteMore（可同时带 copy）→ **不自动 Flush**。
+    ///           "后面还有，先攒着"优先级高于 copy：分片发送（WebSocket 帧、
+    ///           多段响应体）靠它把整批塞进队列后统一 tcp_output 一次，
+    ///           每片都推会把攒批彻底废掉。这一路必须由调用方显式 Flush()。
     enum AppendFlag : uint8_t {
-        kWriteMore = 0x01,      // 后面还有数据，先不要急着推
-        kWriteCopy = 0x02,      // 让底层拷贝一份，调用方可以立刻复用缓冲
+        kWriteCopy = 0x01,      // 让底层拷贝一份（= TCP_WRITE_FLAG_COPY）
+        kWriteMore = 0x02,      // 后面还有数据，先不要急着推（= TCP_WRITE_FLAG_MORE）
     };
 
     /// @brief 一次 Append 的数据已被底层完全接管（不等于对端已收到）
@@ -38,11 +45,14 @@ namespace net {
         /// @brief 追加数据到发送队列
         /// @param src 数据源
         /// @param len 数据大小
-        /// @param flags 追加标志
+        /// @param flags 追加标志，见 AppendFlag
         /// @param cb 发送完成回调
         /// @param ctx 回调上下文
         /// @return 是否追加成功
         /// @warn 追加成功不是发送成功
+        /// @note 自动 Flush 的只有一份数据：**带 copy 且不带 more** 时底层会
+        ///       当场 Flush，等价于"Append + Flush"。带 more 的一律要自己 Flush。
+        ///       不依赖这个捷径的实现（TLS 适配器自己攒裸记录）按各自文档走。
         virtual bool   Append(const void* src, size_t len, uint8_t flags = 0,
                             AppendDone cb = nullptr, void* ctx = nullptr) = 0;
         /// @brief 将发送队列冲刷到 Lwip 中，返回实际发送字节数
@@ -112,9 +122,10 @@ namespace net {
         void (*ready)(void* ctx, ITransport* t){nullptr};
 
         /// @brief 第二阶段失败
+        /// @param err lwIP 的 err_t（负数错误码），这里用 int 收
         /// @note 只会生效一次（已被 End/Disconnect 撤掉的话直接忽略）。
         ///       连接由 AsyncClient 收尾，实现方不要自己去 close。
-        void (*failed)(void* ctx, err_t err){nullptr};
+        void (*failed)(void* ctx, int err){nullptr};
     };
 
     /// @brief 第二阶段的入口

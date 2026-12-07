@@ -1,6 +1,8 @@
 #ifndef NET_CONN_TRANSPORT_INTERNAL_H_
 #define NET_CONN_TRANSPORT_INTERNAL_H_
 
+#include <atomic>
+
 #include "AsyncConnection.h"
 #include "ITransport.h"
 
@@ -26,10 +28,10 @@ namespace net {
         uint32_t PeerIp() const override;
         uint16_t PeerPort() const override;
 
-        AsyncConnection* connection() const { return conn_; }
+        AsyncConnection* connection() const { return conn_.load(std::memory_order_acquire); }
 
     private:
-        AsyncConnection* conn_{nullptr};
+        std::atomic<AsyncConnection*>   conn_{nullptr};           // 底层连接
         DataFn   data_{nullptr};   void* data_ctx_{nullptr};
         DrainFn  drain_{nullptr};  void* drain_ctx_{nullptr};
         ClosedFn closed_{nullptr}; void* closed_ctx_{nullptr};

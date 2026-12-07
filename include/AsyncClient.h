@@ -92,31 +92,23 @@ public:
 private:
     friend class AsyncConnection;
 
-    /// @brief lwIP 连接建立回调（tcpip 线程）
+    
     static err_t ConnectedCb(void* ctx, tcp_pcb* pcb, err_t err);
-    /// @brief 连接就绪（后台线程）：在这里把 conn 包成 transport 交出去
     static void  OnConnected(void* arg, AsyncConnection* conn);
-    /// @brief 连接错误（后台线程）
     static void  OnConnError(void* arg, err_t err);
 
-    // ---- 第二阶段（net::StageSink）的三个口 ----
-    /// @brief 取"交付 / 上报"权，见 net::StageSink::wanted
+    // ---- 第二阶段的三个口 ----
     static bool StageWanted(void* ctx);
-    /// @brief 第二阶段成功：交付 transport
     static void StageReady(void* ctx, net::ITransport* t);
-    /// @brief 第二阶段失败：收掉半成品连接并上报
-    static void StageFailed(void* ctx, err_t err);
+    static void StageFailed(void* ctx, int err);
 
     static bool  TcpScanTask(void* arg);
     static void  DropTcpScan(void* arg);
 
     bool             WakeScanner();
     net::ITransport* MakeTransport(AsyncConnection* conn);
-    /// @brief 取走"待交付/待上报"的状态。只有第一次成功
-    /// @return false = 已经被 End/Disconnect/OnConnError 抢先处理过
     bool             TakePending();
-    /// @brief 无条件上报建立阶段失败（调用方自己保证没报过）
-    void             NotifyFail(err_t err);
+    void             NotifyFail(int err);
 
     char                          worker_name_[12]{};   // "Cli<序号>"，全局唯一
     ConnRegistry*                 registry_{nullptr};
