@@ -5,11 +5,11 @@ menu "MyAsyncTcp组件配置"
     
     config SEND_POOL_CHUNK
         int "发送管理缓冲区数量"
-        default 24
-        range 16 32
+        default 32
+        range 16 128
         help 
             "所有连接共享的发送管理缓冲区数量"
-            "发送缓冲区仅管理发送数据，不存储数据"
+            "发送缓冲区仅管理发送数据，不存储数据（每块约 40 字节，64 块约 2.5KB 静态）"
 
     config CONNECTION_CLEAN_TIME
         int "连接清理时间（秒）"

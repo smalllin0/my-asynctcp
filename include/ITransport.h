@@ -64,6 +64,16 @@ namespace net {
         ///       发送池空且 events 归零，那时才触发 ClosedCallback。两者之间有窗口。
         virtual void   Close() = 0;
 
+        /// @brief 告知传输层"业务还会继续写"，关闭要等业务收尾
+        /// @note 对端先 FIN 时本端仍可发送（CLOSE_WAIT），传输层
+        ///       不能收到 FIN 就 tcp_close —— 那会把还没入队的响应体截断。
+        ///       但只靠"发送池为空"判断又不行：分块发送是一块一块入队的，两块
+        ///       之间池子恰好是空的，此时关闭会截断后续块。
+        ///       所以由业务层显式声明"我还在写"：置 true 后 TryClose 一律推迟，
+        ///       收尾时置 false，连接随即完成关闭并回收（会话槽也在那一刻归还）。
+        /// @note 默认空实现：不关心这个语义的传输（测试桩/纯客户端）无需改动。
+        virtual void SetTxActive(bool active) { (void)active; }
+
         /// @brief 设置"接收空闲超时"（秒）
         /// @note 重复调用：不累加、不重启计时器。
         /// @note TLS 实现把计时挂在底层 TCP 上，语义为"密文多久不到"而非"明文多久

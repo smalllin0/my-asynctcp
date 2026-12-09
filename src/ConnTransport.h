@@ -19,6 +19,7 @@ namespace net {
         size_t Flush() override;
         void   Close() override;
         void   SetRxTimeout(uint16_t seconds) override;
+        void   SetTxActive(bool active) override;
 
         void DataCallback(DataFn cb, void* ctx) override;
         void DrainCallback(DrainFn cb, void* ctx) override;

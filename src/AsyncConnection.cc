@@ -110,29 +110,47 @@ AsyncConnection::~AsyncConnection()
 /// @pre 非 tcpip 线程
 /// @note 三条件同时满足才执行 tcp_close：
 ///   1. state 为 {k_HalfClosedLocal, k_Closing}
-///   2. SendPool 池空
-///   3. events_ == 0
+///   2. 业务已收尾（TxActive == false）
+///   3. SendPool 池空
+///   4. events_ == 0
 void AsyncConnection::TryClose()
 {
     auto s = state_.load(std::memory_order_acquire);
 
-    // 1. 连接状态判定
+    // 1. 业务层还在写（响应体没发完）：此刻池空可能只是"两块之间"的间隙，
+    //    真关下去会把后面的块截断。等业务在收尾处 SetTxActive(false)。
+    if (tx_active_.load(std::memory_order_acquire)) return;
+
+    // 2. 补上被推迟的状态迁移：Close() 在业务还在写时只记账（close_pending_），
+    //    对端 FIN 也是先记账（tcp_recv 的 NULL 分支 → kWorkClose → Close()）。
+    //    到这里业务已经收尾，才真正切进"正在关闭"。
+    if (close_pending_.exchange(false, std::memory_order_acq_rel)) {
+        if (s == ConnectionState::k_Established) {
+            TransitionTo(ConnectionState::k_HalfClosedLocal);
+            s = ConnectionState::k_HalfClosedLocal;
+        } else if (s == ConnectionState::k_HalfClosedRemote) {
+            TransitionTo(ConnectionState::k_Closing);
+            s = ConnectionState::k_Closing;
+        }
+    }
+
+    // 3. 连接状态判定
     if (s != ConnectionState::k_HalfClosedLocal
         && s != ConnectionState::k_Closing) {
         return;
     }
 
-    // 2. SendPool 池空
+    // 4. SendPool 池空
     if (SendPool::GetInstance().HasChunk(this)) {
         return;
     }
 
-    // 3. events_ == 0
+    // 5. events_ == 0
     if (events_.load(std::memory_order_acquire) != 0) {
         return;
     }
 
-    // 4. 执行 tcp_close
+    // 6. 执行 tcp_close
     LwipApiCall(this, [](void* ctx) {
         auto* conn = static_cast<AsyncConnection*>(ctx);
         auto& pcb = conn->pcb_;
@@ -201,6 +219,8 @@ void AsyncConnection::ReleaseSlot() noexcept
 ///       已经没有人会来消费 tcp_sent 了，永远等不到池空。
 void AsyncConnection::Shutdown()
 {
+    // 停服：业务不会再收尾了，先放开 TxActive 这道闸
+    SetTxActive(false);
     Close();
     SendPool::GetInstance().Clear(this);
     TryClose();
@@ -255,6 +275,9 @@ void AsyncConnection::Init(tcp_pcb* pcb, ConnRegistry* registry, const ConnOwner
     last_rx_ms_         = SystemInfo::GetMsSinceStart();
     rx_timeout_second_  = 0;
     nodelay_            = false;
+    tx_active_.store(false, std::memory_order_release);
+    close_pending_.store(false, std::memory_order_release);
+    tx_starved_.store(false, std::memory_order_release);
     pcb_                = pcb;
     registry_           = registry;  
     owner_              = owner;     
@@ -304,13 +327,18 @@ void AsyncConnection::Init(tcp_pcb* pcb, ConnRegistry* registry, const ConnOwner
         if (pb) {
             conn->HandleReceiveEvent(pb);
         } else {
-            // 对端 FIN
+            // 对端 FIN（本端进入 CLOSE_WAIT / FIN_WAIT_2）
             auto s = conn->state_.load(std::memory_order_acquire);
             if (s == ConnectionState::k_HalfClosedLocal) {
                 conn->TransitionTo(ConnectionState::k_Closing);
                 conn->Pend(kWorkClose);
             } else if (s == ConnectionState::k_Established) {
                 conn->TransitionTo(ConnectionState::k_HalfClosedRemote);
+
+                // @important 挂一次 kWorkClose：k_HalfClosedRemote 纯靠 tcp_poll 
+                //   的接收超时（默认 5s）兜底，于是"客户端先关、我们不回话"的短连接会把上层会话槽白占 5 秒。
+                //   挂上之后由 ConnPump 立刻推进关闭；业务还在写就靠 TxActive 推迟。
+                conn->Pend(kWorkClose);
             }
             // k_Closing / k_Closed 不降级
         }
@@ -394,10 +422,20 @@ void AsyncConnection::HandleSentEvent(uint16_t len)
 void AsyncConnection::Close()
 {
     auto s = state_.load(std::memory_order_acquire);
+    // 幂等返回：注意此时若不补 Pend/TryClose，连接可能永远停在半关闭态
     if (s == ConnectionState::k_Closed
         || s == ConnectionState::k_Closing
         || s == ConnectionState::k_HalfClosedLocal
         || s == ConnectionState::k_Recycled) {
+        return;
+    }
+
+    // 业务还在写（响应没发完）：只记账，等它收尾后再进入关闭流程。
+    //   不能现在就切 k_Closing —— CanAppend 只认 Established /
+    //   HalfClosedRemote，切过去等于把剩下的响应块堵死：Write 永远失败，
+    //   业务永远收不了尾，TxActive 也就永远不清，连接和会话槽一起泄漏。
+    if (tx_active_.load(std::memory_order_acquire)) {
+        close_pending_.store(true, std::memory_order_release);
         return;
     }
 
@@ -431,7 +469,12 @@ bool AsyncConnection::Append(const void* data, size_t len, uint8_t apiflags,
     if (!CanAppend()) return false;
 
     auto ok = SendPool::GetInstance().Append(this, data, len, apiflags, cb, ctx);
-    if (!ok) return false;
+    if (!ok) {
+        // 全局池满：本连接此刻一块都没拿到，收不到 tcp_sent，必须让人知道
+        // "我在等块"，否则只能等 500ms 的轮询兜底。
+        tx_starved_.store(true, std::memory_order_release);
+        return false;
+    }
 
     // 自动 Flush 的判据是 copy 并且 非 more（契约见 net::AppendFlag）：
     //   - 纯 copy：调用方把"就这一份"交出来了，返回后可能立刻复用/析构源缓冲，

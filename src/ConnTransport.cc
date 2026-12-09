@@ -70,6 +70,12 @@ namespace net {
         if (c) c->SetRxTimeout(seconds);
     }
 
+    void ConnTransport::SetTxActive(bool active) 
+    {
+        AsyncConnection* c = conn_.load(std::memory_order_acquire);
+        if (c) c->SetTxActive(active);
+    }
+
     void ConnTransport::DataCallback(DataFn cb, void* ctx) 
     {
         data_ = cb;

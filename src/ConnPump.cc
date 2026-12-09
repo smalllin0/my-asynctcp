@@ -45,12 +45,9 @@ void ConnPump::Sent(AsyncConnection* conn)
 
     SendPool::GetInstance().Ack(conn, acked);
 
-    if (!SendPool::GetInstance().HasChunk(conn)) {
-        // 池空 —— 通知业务层这批已 ACK
-        if (conn->on_drain_) conn->on_drain_(conn->on_drain_arg_);
-    } else {
-        conn->Flush();
-    }
+    // 池里还有块：先把能推进的推出去
+    if (SendPool::GetInstance().HasChunk(conn)) conn->Flush();
+    if (conn->on_drain_) conn->on_drain_(conn->on_drain_arg_);
 }
 
 /// @brief 轮询：接收超时 + 兜底重驱动 + 业务 on_poll
@@ -61,6 +58,9 @@ void ConnPump::Poll(AsyncConnection* conn)
     if (conn->rx_timeout_second_ &&
         SystemInfo::Timeout(conn->last_rx_ms_, now,
                             conn->rx_timeout_second_ * 1000)) {
+        // 兜底：对端已经不说话了，在途响应没人收，此时 TxActive 不能继续
+        // 挡着关闭（否则业务侧收尾逻辑一旦漏掉 set(false)，这条连接就永不回收）
+        conn->SetTxActive(false);
         conn->Close();
         ESP_LOGD(TAG, "接收超时，连接关闭。");
     }
@@ -80,7 +80,8 @@ void ConnPump::Poll(AsyncConnection* conn)
 }
 
 /// @brief 错误 / 关闭 / 连接建立的处理体
-/// @note kWorkClose 没有正文：收尾的 TryClose 就是它的全部
+/// @note kWorkClose 只把"该关了"翻译成 Close()：真正 tcp_close 由 TryClose
+///       在发送池空、TxActive 为 false、events 归零后执行。
 void ConnPump::Error(AsyncConnection* conn, uint32_t work)
 {
     if (work & kWorkConnected) {
@@ -88,6 +89,10 @@ void ConnPump::Error(AsyncConnection* conn, uint32_t work)
         conn->TransitionTo(ConnectionState::k_Established);
         if (conn->on_connect_) conn->on_connect_(conn->on_connect_arg_, conn);
     }
+
+    // 对端 FIN 后推进本端关闭：以前这条路径要等 5s 接收超时，
+    // 会话槽跟着白占 5s，是压测下池子很快满的直接原因之一。
+    if (work & kWorkClose) conn->Close();
 
     if (!(work & kWorkError)) return;
 
@@ -150,6 +155,12 @@ bool ConnPump::ScanPass(ConnRegistry* reg, const std::atomic<bool>* stopping, st
 
         // 3. 前面的任务是否再次被发起
         if (conn->Work() & kMask) more = true;
+
+        // 3.1 上次 Append 因全局发送池满而失败的连接：池一有富余就补一次驱动。
+        if (conn->TxStarved() && SendPool::GetInstance().HasFree()) {
+            conn->TakeStarved();
+            if (conn->on_drain_) conn->on_drain_(conn->on_drain_arg_);
+        }
 
         // 收尾：DecPending → TryClose → TryRelease
         conn->DecPending();

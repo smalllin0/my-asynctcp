@@ -100,6 +100,12 @@ public:
         return n;
     }
 
+    /// @brief 池里还有空闲块吗（饥饿连接补驱动前问一句）
+    bool HasFree() const {
+        std::lock_guard<std::mutex> lock(mtx_);
+        return free_ != nullptr;
+    }
+
 
 private:
     

@@ -118,6 +118,18 @@ public:
     uint16_t  GetRemotePort();
     uint32_t  GetRemoteIp() const;
     void SetRxTimeout(uint16_t second) { rx_timeout_second_ = second; }
+    /// @brief 业务声明"我还在写"：置 true 后 TryClose 推迟到业务收尾
+    /// @note 分块发送两块之间发送池恰好是空的，仅凭"池空"判断会切断后续块。
+    void SetTxActive(bool active) { tx_active_.store(active, std::memory_order_release); }
+    bool TxActive() const { return tx_active_.load(std::memory_order_acquire); }
+
+    /// @brief 上一次 Append 因**全局发送池满**而失败（饥饿）
+    /// @note 这种连接自己池子里一块都没有，所以永远不会收到 tcp_sent →
+    ///       on_drain_，只能靠 500ms 的轮询兜底, 标记之后由扫描线程
+    ///       在别人释放出块时补一次驱动。
+    void MarkStarved() { tx_starved_.store(true, std::memory_order_release); }
+    bool TxStarved() const { return tx_starved_.load(std::memory_order_acquire); }
+    bool TakeStarved() { return tx_starved_.exchange(false, std::memory_order_acq_rel); }
     void SetNoDelay(bool nodelay);
     void OnError(ErrorCb cb, void* arg = nullptr)     { on_error_   = cb; on_error_arg_   = arg; }
     void OnData(DataCb cb, void* arg = nullptr)       { on_data_    = cb; on_data_arg_    = arg; }
@@ -194,6 +206,9 @@ private:
     std::atomic<uint32_t>           work_{0};                   // 待办位（见 WorkBit）
     std::atomic<size_t>             ack_rx_bytes_{0};           // 已经接收完成字节数
     std::atomic<size_t>             ack_tx_bytes_{0};           // tcp_sent 累计确认字节
+    std::atomic<bool>               tx_active_{false};          // 业务仍在写，关闭要等它收尾
+    std::atomic<bool>               close_pending_{false};      // 收过"该关了"，等业务收尾后补状态迁移
+    std::atomic<bool>               tx_starved_{false};         // Append 曾因全局池满失败，等补驱动
     uint32_t                        last_rx_ms_;
     uint16_t                        rx_timeout_second_{0};
     std::atomic<RxMode_t>           rx_mode_;                   // 接收交付方式

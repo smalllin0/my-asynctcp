@@ -536,7 +536,7 @@ extern "C" void app_main(void)
   `ClosedCallback` 都已跑完，此时 `delete transport` 是安全的。顺序上要**先处理 transport，
   再销毁 `AsyncClient`**。
 
-把 `transport` 直接交给 `aw2::HttpClient` / `aw2::WsClient` 就是完整的 HTTP / WebSocket 客户端
+把 `transport` 直接交给 `aw::HttpClient` / `aw::WsClient` 就是完整的 HTTP / WebSocket 客户端
 —— 那两层只认 `Append/Flush/Close`，不需要知道这条连接是明文还是 TLS。
 
 ### TLS 客户端：通过"第二阶段"接进来
@@ -564,7 +564,7 @@ extern "C" void app_main(void)
 }
 ```
 
-`OnReady` 拿到的就是普通 `net::ITransport*`（`IsTls()` 为 true），`aw2::HttpClient`
+`OnReady` 拿到的就是普通 `net::ITransport*`（`IsTls()` 为 true），`aw::HttpClient`
 一行都不用改。要点：
 
 - **`SetStage` 与 `SetTransportFn` 互斥**：设了 stage 就不再走 `TransportFn`。
