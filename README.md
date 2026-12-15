@@ -546,19 +546,17 @@ TCP 建链成功不等于连接可用。TLS 还要再握一次手，而握手是
 "建链 → 可用"之间留成一段可插拔的**第二阶段**（`net::StageFn` / `net::StageSink`）：
 
 ```cpp
-#include "my_tls.h"          // 见 my-tls：TlsClientStage 就是这一段的实现
+#include "my_tls.h"          // 见 my-tls：AsyncTlsClient 是这一段的现成实现
 
-static AsyncClient  client;
-static TlsClientStage stage;   // 与 client 同寿命；一次服务一条连接
+static AsyncTlsClient client("example.com", /*handshake_timeout_s=*/10);
+// 一个对象一条连接；要连第二个域名就再建一个，域名各带各的
 
 extern "C" void app_main(void)
 {
-    TlsClientConfig cfg;
-    cfg.hostname = "example.com";   // SNI + 证书名校验；默认用 IDF 内置证书包做 CA
-    TlsClient::GetInstance().Begin(cfg);
+    // 控制面：进程一次，解析 CA / 建 ssl_config 模板 / 握手闸门
+    TlsClient::GetInstance().Begin(TlsClientConfig{});   // 默认 verify + IDF 证书包
 
-    client.SetStage(&TlsClientStage::Run, &stage);   // 关键一行
-    client.OnReady(OnReady);        // 此刻拿到的 transport 已经能收发明文
+    client.OnReady(OnReady);        // 建链 + 握手都成功，此刻能收发明文
     client.OnFail(OnFail);          // 证书不对 / 握手超时 / 握手中途被关
     client.Connect("93.184.216.34", 443);
 }
@@ -567,13 +565,18 @@ extern "C" void app_main(void)
 `OnReady` 拿到的就是普通 `net::ITransport*`（`IsTls()` 为 true），`aw::HttpClient`
 一行都不用改。要点：
 
+- 底层机制是 `SetStage(net::StageFn, void*)`（本例的 `AsyncTlsClient` 内部替你调）；
+  只有**运行期要在明文 / TLS 之间切换**时才需要直接用它，例如 MQTT 的 `use_tls`。
 - **`SetStage` 与 `SetTransportFn` 互斥**：设了 stage 就不再走 `TransportFn`。
 - **失败只有 `OnFail` 一条出口**，不会先给一条假的 Ready 再补一个关闭。具体原因看日志
   与 `TlsClient::LastError()`；`err` 是 `ERR_ABRT`（TLS 层拒了）、`ERR_TIMEOUT`（握手超时）
   或 `ERR_CLSD`（握手期间连接没了）。
 - **一个 `TlsClientStage` 同时只服务一条连接**（与 `AsyncClient` 的"一次一条"对齐）。
   上一轮还没收尾时 `Run` 会拒新连接并报 `ERR_USE`。
-- **握手超时默认 15s**，打在连接的 `tcp_poll` 上（粒度 `CONFIG_ASYNC_POLL_TIME`），
+- **多域名**：`cfg.hostname` 只是默认值。要给这条连接换个域名，在 `Connect()` 前调
+  `stage.SetHostname("other.example.org")`（`nullptr` = 回到默认，`""` = 不带名字）。
+  不同 stage 各带自己的名字可以并发，底层共用一份 TLS 配置模板。详见 my-tls README。
+- **握手超时默认 15s**，打在连接的 `tcp_poll` 上（粒度是百毫秒级，不是精确定时器），
   不另起定时器。`TlsClientStage::SetHandshakeTimeout(0)` 可以关掉。
 
 这也是服务端 `if (!tls_enabled_) Attach(明文) else Attach(TLS)` 那个分叉的客户端版本：
